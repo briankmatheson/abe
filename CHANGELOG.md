@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- IOPS arbiter: each active volume's guarantee is at most
+  `ABE_QOS_GUARANTEE_IOPS` (default 250), then lowered as before to half its
+  fair share and its part of `ABE_QOS_GUARANTEE_PCT` of the drive. On a
+  182k IOPS drive with 81 volumes the old rule guaranteed each ~740.
+
 ## 0.9.1
 
 Docs and a hint; no code changes. Cut without the full release gate at
