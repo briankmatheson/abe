@@ -68,20 +68,27 @@
 # capped 5 seconds under the kernel's NVMe io_timeout.
 #ABE_LVM_ALARM=10
 
-# IOPS arbiter. Every export gets a ceiling (GET /qos/<id>): guaranteed the
-# smallest of ABE_QOS_GUARANTEE_IOPS, half its fair share and its part of
-# ABE_QOS_GUARANTEE_PCT of the drive, at most ABE_QOS_CEILING_PCT of it, all
-# of them together at most that too. The drive's IOPS: ABE_IOPS_CAPACITY, else measured once (10 s of
-# fio on a scratch LV, only while I/O pressure is under ABE_QOS_QUIET_PCT,
-# retried every ABE_QOS_RETRY_SECS) and kept in ABE_QOS_RECORD; delete the
-# record to measure again, ABE_QOS_MEASURE=0 to never measure.
+# QoS arbiter, in IOPS and bytes/s. Every export gets a ceiling (GET /qos/<id>,
+# enforced by abe-csi with cgroup io.max): guaranteed the smallest of
+# ABE_QOS_GUARANTEE_IOPS / ABE_QOS_GUARANTEE_BPS, half its fair share and its
+# part of ABE_QOS_GUARANTEE_PCT of the drive, at most ABE_QOS_CEILING_PCT of
+# it (and never above ABE_QOS_MAX_BPS), all of them together at most that
+# too. The drive's IOPS and bytes/s: ABE_IOPS_CAPACITY / ABE_BPS_CAPACITY,
+# else measured once (10 s of fio each on a scratch LV, only while I/O
+# pressure is under ABE_QOS_QUIET_PCT, retried every ABE_QOS_RETRY_SECS) and
+# kept in ABE_QOS_RECORD; delete the record to measure again,
+# ABE_QOS_MEASURE=0 to never measure. Byte rates take 200M (10^6), 200MiB,
+# plain bytes, or 0/max for no limit.
 #ABE_IOPS_CAPACITY=
+#ABE_BPS_CAPACITY=
 #ABE_QOS_RECORD=/var/lib/abe/drive.json
 #ABE_QOS_MEASURE=1
 #ABE_QOS_FIO_SECONDS=10
 #ABE_QOS_QUIET_PCT=2
 #ABE_QOS_RETRY_SECS=600
 #ABE_QOS_GUARANTEE_IOPS=250
+#ABE_QOS_GUARANTEE_BPS=5M
+#ABE_QOS_MAX_BPS=200M
 #ABE_QOS_GUARANTEE_PCT=33
 #ABE_QOS_CEILING_PCT=80
 #ABE_QOS_INTERVAL_SECS=5
