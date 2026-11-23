@@ -11,6 +11,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # every tag, to tell whether this one is the newest
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo install cargo-deb --locked
@@ -20,6 +22,12 @@ jobs:
         run: |
           v="${GITHUB_REF_NAME#v}"
           echo "version=$v" >> "$GITHUB_OUTPUT"
+          # Latest only for the highest v* tag: re-running an older tag's
+          # release must not take the badge from a newer one (v0.7.1 did).
+          top=$(git tag -l 'v*' --sort=-v:refname | head -1)
+          if [ "$GITHUB_REF_NAME" = "$top" ]; then latest=true; else latest=false; fi
+          echo "latest=$latest" >> "$GITHUB_OUTPUT"
+          echo "$GITHUB_REF_NAME: newest tag is $top, latest=$latest"
           # the CHANGELOG section for this version: from its "## " heading
           # to the next one
           awk -v v="$v" '/^## /{p = index($0, v) > 0} p' CHANGELOG.md \
@@ -29,4 +37,5 @@ jobs:
         with:
           name: abe ${{ steps.meta.outputs.version }}
           body_path: notes.md
+          make_latest: ${{ steps.meta.outputs.latest }}
           files: target/debian/*.deb
