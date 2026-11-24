@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.7.3
+
+- `LICENSE`: the full GPLv3 text, so the licence the package declares ships
+  with the source (#11). No code changes.
+
 ## 0.7.2
 
 - `GET /grow/<id>?bytes=N`: grow a volume (never shrink it). `lvextend`, then
