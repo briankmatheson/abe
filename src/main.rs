@@ -1969,6 +1969,29 @@ fn extend_lv(path: &str, bytes: u64) -> Result<()> {
     )
 }
 
+/// Tell each nvmet namespace under `nsdir` that its backing size changed
+/// (write "1" to its revalidate_size). No namespaces (the volume is not
+/// exported now): 0. A namespace without revalidate_size (an older kernel)
+/// is a conflict: the LV grew, but the initiator sees it only after a
+/// reconnect, and the caller must know.
+fn revalidate_namespaces(nsdir: &Path, id: &str, now: u64) -> Res<u32> {
+    let mut revalidated = 0;
+    if let Ok(rd) = fs::read_dir(nsdir) {
+        for ns in rd.flatten() {
+            let f = ns.path().join("revalidate_size");
+            if !f.exists() {
+                return Err(Fail::conflict(format!(
+                    "grew {id} to {now} bytes, but this kernel's nvmet has no revalidate_size: \
+                     the initiator sees the new size after it reconnects"
+                )));
+            }
+            fs::write(&f, "1").map_err(|e| Fail::ctx("revalidate_size")(e))?;
+            revalidated += 1;
+        }
+    }
+    Ok(revalidated)
+}
+
 fn grow_locked(id: &str, bytes: u64) -> Res<GrowReply> {
     let lvs = list_lvs().map_err(Fail::ctx("lvs"))?;
     let lv = lvs
@@ -1987,24 +2010,11 @@ fn grow_locked(id: &str, bytes: u64) -> Res<GrowReply> {
         .map(|l| l.bytes)
         .unwrap_or(from);
     // every namespace of the volume's subsystem: tell nvmet the size changed
-    let mut revalidated = 0;
     let nsdir = Path::new(&nvmet_path())
         .join("subsystems")
         .join(id)
         .join("namespaces");
-    if let Ok(rd) = fs::read_dir(&nsdir) {
-        for ns in rd.flatten() {
-            let f = ns.path().join("revalidate_size");
-            if !f.exists() {
-                return Err(Fail::conflict(format!(
-                    "grew {id} to {now} bytes, but this kernel's nvmet has no revalidate_size: \
-                     the initiator sees the new size after it reconnects"
-                )));
-            }
-            fs::write(&f, "1").map_err(|e| Fail::ctx("revalidate_size")(e))?;
-            revalidated += 1;
-        }
-    }
+    let revalidated = revalidate_namespaces(&nsdir, id, now)?;
     info!("{id}: {from} -> {now} bytes, {revalidated} namespace(s) revalidated");
     Ok(GrowReply {
         id: id.to_string(),
@@ -4456,5 +4466,52 @@ table inet abe {
         let (state, _devs, _stack) = proc_detail(std::process::id());
         assert!(["R", "S"].contains(&state.as_str()), "{state}");
         assert_eq!(proc_detail(u32::MAX).0, "?");
+    }
+
+    #[test]
+    fn lv_size_rounds_up_to_whole_mib_and_at_least_4() {
+        assert_eq!(bytes_to_lv_size(1), "4M");
+        assert_eq!(bytes_to_lv_size(5 << 20), "5M");
+        assert_eq!(bytes_to_lv_size((5 << 20) + 1), "6M");
+        assert_eq!(bytes_to_lv_size(2 << 30), "2048M");
+    }
+
+    fn ns_tmp(tag: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("abe-grow-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn grow_revalidates_every_namespace() {
+        let d = ns_tmp("all");
+        for n in ["1", "2"] {
+            fs::create_dir_all(d.join(n)).unwrap();
+            fs::write(d.join(n).join("revalidate_size"), "0").unwrap();
+        }
+        assert_eq!(revalidate_namespaces(&d, "v", 1 << 30).ok(), Some(2));
+        for n in ["1", "2"] {
+            assert_eq!(
+                fs::read_to_string(d.join(n).join("revalidate_size")).unwrap(),
+                "1"
+            );
+        }
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn grow_of_an_unexported_volume_revalidates_nothing() {
+        let d = std::env::temp_dir().join(format!("abe-grow-none-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        assert_eq!(revalidate_namespaces(&d, "v", 1).ok(), Some(0));
+    }
+
+    #[test]
+    fn grow_on_a_kernel_without_revalidate_size_says_so() {
+        let d = ns_tmp("old");
+        fs::create_dir_all(d.join("1")).unwrap();
+        assert!(revalidate_namespaces(&d, "v", 1 << 30).is_err());
+        let _ = fs::remove_dir_all(&d);
     }
 }
