@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.8.0
+
+The release where growing a volume is tested end to end: aviary's PVC
+expansion (abe-csi 0.6.0, through xdebbie 0.22's `POST /v1/volumes/{id}/grow`)
+calls abe's `GET /grow/<id>?bytes=N`. abe's own code is as in 0.7.3; 0.7.3
+was never tagged, so 0.8.0 also carries its licence change.
+
+- Tests for grow (#16): the size rounding (`bytes_to_lv_size`: whole MiB,
+  rounded up, at least 4M) and the nvmet step, split out as
+  `revalidate_namespaces` (every namespace revalidated, an unexported volume
+  none, a kernel without `revalidate_size` an error).
+- `LICENSE`: the full GPLv3 text (#11, was 0.7.3).
+
 ## 0.7.3
 
 - `LICENSE`: the full GPLv3 text, so the licence the package declares ships
