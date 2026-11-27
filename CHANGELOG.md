@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.9.1
+
+Docs and a hint; no code changes. Cut without the full release gate at
+the user's call (2026-11-27); `alpha` points here.
+
+- Docs rewritten in six parts: getting started, network, storage,
+  compute, reference, glossary (#19); a one-screen README (#18).
+- The package's postinst points its TLS hint at `docs/network.md`.
+- The version says what it is: the `v0.9.0` tag sat on a commit whose
+  Cargo.toml still read 0.8.0, so its package was named 0.8.0. 0.9.1 is
+  the first package named 0.9.
+
 ## 0.8.0
 
 The release where growing a volume is tested end to end: aviary's PVC
