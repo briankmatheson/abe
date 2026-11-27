@@ -1,0 +1,229 @@
+# Network
+
+abe listens in two places: the HTTPS API on `ABE_LISTEN` (443), and nvmet
+on `ABE_TRADDR`, one TCP port per export from 23000-23999. Each export's
+port is open only to the address that asked for it.
+
+## What you need
+
+- abe installed and configured ([getting started](getting-started.md)).
+- One IPv4 address on the box that initiators can reach. On an xdebbie
+  box that is the underlay address, `10.22.<box>.1` on `wg-flock`.
+
+## The API listener and TLS
+
+abe serves its API on `ABE_LISTEN`, default `0.0.0.0:443`. On a box with
+more than one network, bind it to the private address only:
+
+```
+ABE_LISTEN=10.22.1.1:443
+```
+
+The API is HTTPS with mutual TLS. abe presents `ABE_TLS_CERT` and
+`ABE_TLS_KEY`, and accepts a client only if its certificate chains to
+`ABE_TLS_CA`. There is no other authentication, no users and no tokens. A
+client without a good certificate fails the handshake and never reaches a
+handler. So guard the CA: anyone it signs for can create and delete
+every volume.
+
+abe loads the three files before it touches anything on the host. A
+missing or bad file exits 3 with the path in the log, and nothing has
+changed. Change a certificate by replacing the file and restarting abe.
+
+`ABE_TLS=off` serves plain HTTP with no authentication. It is for the
+unprivileged test harness and for experiments; abe logs
+`ABE_TLS=off: the API is served over plain HTTP without authentication`
+at every start. `/version` reports `"tls": false`.
+
+At startup abe prints one `Listening on https://ADDRESS:443` line per
+address. With `0.0.0.0` that is every non-loopback IPv4 address on the
+box.
+
+## nvmet: listen and advertise addresses
+
+Every export gets an nvmet port with `addr_traddr` set to `ABE_TRADDR`
+(default `0.0.0.0`, every interface), `addr_trtype` `tcp` and
+`addr_adrfam` `ipv4`. Set `ABE_TRADDR` to the one address initiators use.
+
+Replies tell initiators where to connect: `traddr` and the `nvme connect`
+line in `message` use `ABE_ADVERTISE`. It defaults to `ABE_TRADDR`, and
+`0.0.0.0` means nothing to another box, so set it whenever `ABE_TRADDR`
+is the wildcard:
+
+```
+ABE_TRADDR=10.22.1.1
+ABE_ADVERTISE=10.22.1.1
+```
+
+nvmet accepts any host NQN (`attr_allow_any_host` is 1). The fence below
+is the only thing deciding who may connect.
+
+## The port range
+
+Each export takes the lowest free TCP port from `ABE_PORT_MIN` to
+`ABE_PORT_MAX`, 23000-23999 by default, so 1000 exports per box. A port a
+delete frees is the next one handed out. When the range is full,
+`/configure`, `/clone` and `GET /id` answer 503
+`no free nvmet port in 23000-23999 (1000 exported)` and leave nothing
+behind.
+
+abe refuses to start (exit 2) unless `1 <= ABE_PORT_MIN <= ABE_PORT_MAX <=
+65535`.
+
+The default range sits below the kernel's ephemeral range (32768-60999).
+At startup abe also appends its range to
+`/proc/sys/net/ipv4/ip_local_reserved_ports`, so a local program can never
+take one of its ports as a source port. That is best effort: a failure is
+logged and abe goes on.
+
+The configfs directory of a port is named after its number
+(`/sys/kernel/config/nvmet/ports/23002`). abe reads only `addr_trsvcid`,
+so ports made by older versions under other names (`ports/1`) still
+count.
+
+If you change the range, volumes on ports outside it move into the new
+range at the next re-export pass (they count as `moved`) and stay fenced
+on their old port until then.
+
+## The port fence
+
+NVMe/TCP in the kernel has no certificate authentication (its TLS is
+pre-shared keys only). So abe fences each port to **the address the API
+call came from**: the TLS peer of the `/configure`, `GET /id` or
+`/clone` that exported it. It is never a parameter. To reach a volume you
+need a certificate *and* that source address.
+
+abe owns one nftables table, `inet abe`, with two sets:
+
+- `ports`: every exported port.
+- `allowed`: `client ip . port` pairs.
+
+Its input chain (priority `filter - 10`) accepts a packet whose source
+and port are in `allowed`, and answers any other new connection (a bare
+SYN) to a port in `ports` with a TCP reset. IPv6 to those ports is always
+reset. The full table is in the [reference](reference.md#the-nft-table).
+
+See it with:
+
+```
+sudo nft list table inet abe
+```
+
+```
+set allowed {
+        type ipv4_addr . inet_service
+        comment "client ip . nvmet port opened by abe"
+        elements = { 192.168.10.20 . 23000 }
+}
+```
+
+How the fence follows the volumes:
+
+1. At startup the table goes up before anything is exported, already
+   holding the exports that survived the restart. If nft cannot install
+   it, abe exits 4.
+2. A new export is opened to its caller right after nvmet is set up. If
+   the fence cannot be opened, the export is torn down and the request
+   fails: a volume nobody can reach is worse than an error.
+3. `GET /id/<id>` on an exported volume moves its port to the caller.
+   The old client's session keeps running, because only new connections
+   are judged; it loses access at its next reconnect.
+4. A delete or a seal closes the port before the export goes.
+5. Every re-export pass replaces the whole table in one transaction.
+
+The caller is recorded in the volume's `abe_client` tag, and `/volumes`
+shows who the fence lets in now as `client`.
+
+Only SYNs are rejected, so an initiator on the abe box itself works: the
+SYN-ACK back to it passes the same input hook and is never reset.
+
+### Adopting old exports
+
+A volume exported by abe before 0.5.0 has no `abe_client` tag. On the
+first re-export pass abe looks in `/proc/net/tcp` for established
+connections to its port:
+
+- Exactly one peer: abe *adopts* it. The port is opened to that address,
+  the tag is written, and the log says `adopted <ip> for <id> on <port>`.
+- None, or more than one: the port stays shut. The id is listed in `closed` in
+  the pass summary, and `/utilization` warns
+  `N volume(s) exported with no client; closed until attached again`.
+  The next `GET /id/<id>` opens it to whoever asks.
+
+### IPv4 only
+
+The fence is IPv4 only today. An API request from an IPv6 address
+(other than a v4-mapped one) that would export something is a 400:
+`fence needs an IPv4 client address (request came from ...)`.
+`ABE_TRADDR` must be an IPv4 address.
+
+### Rebuilding it
+
+If something has flushed or mangled the table, rebuild it from the live
+exports:
+
+```
+curl --cacert ca.pem --cert client.pem --key client-key.pem https://10.22.1.1/reexport
+```
+
+## Firewall rules to open
+
+abe does not touch any rule outside its own table. Open the API port
+and the port range on the interface initiators use. On an xdebbie box:
+
+```
+sudo ufw allow in on wg-flock proto tcp from 10.22.0.0/16 to any port 443 comment 'abe api'
+sudo ufw allow in on wg-flock proto tcp from 10.22.0.0/16 to any port 23000:23999 comment 'abe nvme/tcp'
+```
+
+Keep the word `xdebbie` out of these comments: xdebbie's bootstrap
+deletes `xdebbie`-tagged rules it did not make.
+
+## Waiting for the underlay at startup
+
+nvmet can only listen on an address that exists. When `ABE_TRADDR` is an
+address that comes up after boot (a WireGuard underlay), exports fail
+with `EADDRNOTAVAIL` until it does. abe handles that in the re-export
+pass:
+
+1. It retries the pass every 2 s for up to `ABE_REEXPORT_WAIT` seconds
+   (90), and serves no request until then.
+2. After that it serves anyway and retries what is left every 10 s, until
+   every volume is exported (`re-export: every volume is exported now`).
+
+The API listener is different: if `ABE_LISTEN` names an address that is
+not there yet, binding fails and abe exits 5; systemd starts it again 5 s
+later. On xdebbie boxes, make abe wait for the underlay with a drop-in:
+
+```
+sudo mkdir -p /etc/systemd/system/abe.service.d
+sudo tee /etc/systemd/system/abe.service.d/underlay.conf <<'EOF'
+[Unit]
+After=xdebbied.service
+[Service]
+ExecStartPre=/usr/bin/timeout 90 /bin/sh -c 'until ip -4 addr show to 10.22.1.1/32 | grep -q inet; do sleep 1; done'
+EOF
+sudo systemctl daemon-reload
+```
+
+## If it does not work
+
+- If `nvme connect` fails with `failed to connect socket` or times out,
+  then compare its source address with `client` in `/volumes`. Call
+  `GET /id/<id>` from the initiator to move the port to it.
+- If `nvme connect` reaches nothing at all, then check `traddr` in the
+  reply. `0.0.0.0` means `ABE_ADVERTISE` is not set.
+- If `/configure` answers 400 `fence needs an IPv4 client address`, then
+  call abe over IPv4.
+- If the journal says `re-export: address not available yet; retrying in 2s`
+  for 90 s, then `ABE_TRADDR` is not on any interface. Check
+  `ip -4 addr`.
+- If `/utilization` warns that volumes are `closed until attached again`,
+  then their client is unknown. Each consumer calls `GET /id/<id>` once.
+- If `nft list table inet abe` says the table does not exist, then call
+  `GET /reexport`.
+- If the journal warns `could not reserve ports ... from ephemeral use`,
+  then a local initiator may collide with an export now and then. The
+  fence still works.
+
+Every setting named here is in the [reference](reference.md#network-and-tls).
