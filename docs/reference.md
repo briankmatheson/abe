@@ -1,0 +1,423 @@
+# Reference
+
+Every setting, endpoint, tag, exit code and path in abe 0.8.0, checked
+against `src/main.rs` and `src/qos.rs`.
+
+The other pages explain how these fit together:
+[getting started](getting-started.md), [network](network.md),
+[storage](storage.md), [compute](compute.md). Words are defined in the
+[glossary](glossary.md).
+
+## Environment variables
+
+abe reads its settings from the environment only. The package's systemd
+unit loads them from `/etc/default/abe`; every line there is commented
+out, so a fresh install runs on the defaults below. An empty value counts
+as unset for the variables marked *empty = default*.
+
+### Storage
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `ABE_VG` | `abe` | Volume group the volumes are made in. |
+| `ABE_THIN_POOL` | unset (*empty = default*) | Thin pool inside `ABE_VG`. Set it and volumes are thin LVs; bases and clones need it. |
+| `ABE_VOL_SIZE` | `10G` | Size of a volume made without `size` or `bytes`. Passed to `lvcreate -L` as written. |
+
+### Network and TLS
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `ABE_LISTEN` | `0.0.0.0:443` | API address, `IP:PORT`. A value that does not parse exits 2. |
+| `ABE_TLS` | `on` | Any value but `off` means mutual TLS. `off` serves plain HTTP with no authentication, and abe warns about it at every start. |
+| `ABE_TLS_CERT` | `/etc/abe/cert.pem` | Server certificate, PEM, leaf first (*empty = default*). |
+| `ABE_TLS_KEY` | `/etc/abe/key.pem` | Its private key: PKCS#8, RSA or EC PEM (*empty = default*). |
+| `ABE_TLS_CA` | `/etc/abe/ca.pem` | CA bundle that client certificates must chain to (*empty = default*). |
+| `ABE_TRADDR` | `0.0.0.0` | IPv4 address nvmet listens on for every export. |
+| `ABE_ADVERTISE` | `ABE_TRADDR` | Address put in replies as `traddr` and in the `nvme connect` line (*empty = default*). |
+| `ABE_PORT_MIN` | `23000` | Lowest nvmet TCP port. |
+| `ABE_PORT_MAX` | `23999` | Highest. abe exits 2 unless `1 <= min <= max <= 65535`. |
+| `ABE_NFT` | `nft` on `PATH`, else `/usr/sbin/nft` | The nft binary for the port fence (*empty = default*). |
+| `ABE_REEXPORT_WAIT` | `90` | Seconds startup keeps retrying the re-export pass while the listen address is missing (`EADDRNOTAVAIL`). |
+
+### New-volume fio check
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `ABE_FIO_SECONDS` | `5` | Measured seconds of fio on each new volume. `0` turns the check off. |
+| `ABE_FIO_RAMP` | `3` | Unmeasured warm-up seconds before that. |
+| `ABE_FIO_BS` | `4k` | Block size (*empty = default*). |
+| `ABE_FIO_IODEPTH` | `1` | Writes in flight. `0` or junk means 1. |
+
+### IOPS arbiter
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `ABE_IOPS_CAPACITY` | unset | The drive's IOPS. Unset: use the record, else measure. |
+| `ABE_QOS_RECORD` | `/var/lib/abe/drive.json` | Where the measured capacity is kept. Delete it to measure again. |
+| `ABE_QOS_MEASURE` | measure | `0` never measures; without a capacity nothing is shaped. |
+| `ABE_QOS_FIO_SECONDS` | `10` | Length of the measurement (after 2 s of warm-up). |
+| `ABE_QOS_QUIET_PCT` | `2` | Measure only while I/O pressure (PSI `some avg60`) is under this. |
+| `ABE_QOS_RETRY_SECS` | `600` | How long to wait before trying to measure again. |
+| `ABE_QOS_GUARANTEE_PCT` | `33` | Share of the drive the guarantees may add up to (capped at 100). |
+| `ABE_QOS_CEILING_PCT` | `80` | Most of the drive one export, and all of them together, may use (capped at 100). |
+| `ABE_QOS_INTERVAL_SECS` | `5` | How often the arbiter samples and recomputes. |
+
+### LVM watchdog and tests
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `ABE_LVM_ALARM` | `10` | Seconds an NVMe-oF controller on this host may stay `connecting` while an LVM command runs before abe deletes it. Capped 5 s under the kernel's NVMe `io_timeout`, never under 1 s. `0` turns the watchdog and its logging off. |
+| `ABE_NVMET_PATH` | `/sys/kernel/config/nvmet` | nvmet configfs root. Tests only. |
+| `ABE_NVME_CLASS_PATH` | `/sys/class/nvme` | Where controllers are listed. Tests only. |
+| `RUST_LOG` | `info` (set by the unit) | Log level (env_logger). |
+
+## API
+
+All routes, as `main()` mounts them. With `ABE_TLS` on, a client without a
+certificate that chains to `ABE_TLS_CA` never reaches a handler: the TLS
+handshake fails. Every reply is JSON. Errors are
+`{"error": "<what went wrong>"}` with the status below; any failing
+LVM, nvmet or nft step is a 500 whose message names the step (for
+example `lvcreate failed: ...`).
+
+Requests that export something (`/configure`, `GET /id`, `/clone`) open
+the port to the request's source address. A source that is IPv6 (and not
+v4-mapped) is a 400: `fence needs an IPv4 client address`.
+
+| Method | Path | Does |
+|---|---|---|
+| GET | [`/configure`](#configure) | Create a volume (or base) and export it |
+| GET | [`/id/<id>`](#id) | Export an existing volume to the caller |
+| DELETE | [`/id/<id>`](#id) | Unexport and remove a volume |
+| GET | [`/clone/<id>`](#clone) | Make a thin snapshot of a volume and export it |
+| GET | [`/seal/<id>`](#seal) | Freeze a base: unexport it for good |
+| GET | [`/grow/<id>`](#grow) | Grow a volume |
+| GET | [`/volumes`](#volumes) | List every volume |
+| GET | [`/utilization`](#utilization) | Pool or VG usage |
+| GET | [`/reexport`](#reexport) | Run the re-export pass now |
+| GET | [`/qos`](#qos), `/qos/<id>` | IOPS ceilings |
+| GET | [`/version`](#version) | Version and features |
+
+### The export reply
+
+`/configure`, `GET /id` and `DELETE /id` answer with this object; `/clone`
+adds to it.
+
+| Field | Meaning |
+|---|---|
+| `message` | A ready-to-run line: `sudo nvme connect -a <traddr> -t tcp -s <port> -n <id>`. For a sealed base: `<id> is a sealed base; clone it`. For a delete: `deleted <id>`. |
+| `id` | Volume id: 32 hex characters. |
+| `port` | nvmet TCP port (trsvcid), as a string. Empty for a sealed base. |
+| `traddr` | `ABE_ADVERTISE`. |
+| `nqn` | Same as `id`. |
+| `bytes` | LV size in bytes. Absent on a delete. |
+| `perf` | New volumes from `/configure` only: `bs`, `iodepth`, `seconds`, `write_mib_s`, `write_iops`, `write_lat_us`, `trimmed`. `null` when the check was skipped or off. |
+| `existing` | `true` when `name` or `base` matched a volume that already existed. |
+| `base`, `sealed` | Base volumes only. |
+| `client` | The IPv4 address the port is open to: the caller. |
+
+### /configure
+
+`GET /configure` creates a volume and exports it.
+
+| Parameter | Meaning |
+|---|---|
+| `bytes=N` | Size in bytes, rounded up to a whole MiB, at least 4 MiB. Wins over `size`. |
+| `size=S` | Size for `lvcreate -L` as written (`5G`, `512M`). abe parses k/m/g/t/p only to compare with an existing named volume. |
+| `raw=true` | No partition table, no fio. |
+| `name=X` | Idempotency key, tag `abe_name=X`. |
+| `base=IMAGE` | Make or return the base for `IMAGE`, tag `abe_base=IMAGE`. Implies raw. |
+
+Without `bytes` or `size` the size is `ABE_VOL_SIZE`.
+
+| Status | When |
+|---|---|
+| 200 | Made, or matched by `name`/`base`. |
+| 400 | `name` or `base` not `[A-Za-z0-9._+:-]{1,128}`; IPv6 caller. |
+| 409 | `name` or `base` matched a volume smaller than asked for; `name` matched a sealed base. |
+| 500 | A step failed (`lvcreate`, `parted`, export, fence, tags), or fio damaged the partition table (the volume is removed). Nothing is left behind. |
+| 503 | `no free nvmet port in 23000-23999 (N exported)`. |
+
+### /id
+
+`GET /id/<id>` exports the volume if it is not exported, opens its port to
+the caller (closing it to anyone else), records `abe_port` and
+`abe_client`, and returns the export reply. Idempotent.
+
+- 404 `no volume <id>`.
+- 409 `<id> is a sealed base; clone it`.
+- 503 when no port is free.
+
+`DELETE /id/<id>` closes the port in the fence, removes the nvmet
+export, removes any partition mapping holding the LV (`dmsetup remove`),
+then `lvremove`. Works on a base; its clones keep their data. Reply: the
+export reply with `message: "deleted <id>"` and the port it had.
+
+- 404 only when there is neither an export nor an LV.
+
+### /clone
+
+`GET /clone/<id>` makes a thin snapshot of `<id>`, clears its
+activation-skip flag, activates it, optionally grows it, drops any
+`abe_*` tags it inherited and exports it. No fio.
+
+| Parameter | Meaning |
+|---|---|
+| `bytes=N` | Size of the clone. Default the origin's; may not be smaller. |
+| `name=X` | Idempotency key, as for `/configure`. A retry returns the existing clone even if its origin is gone. |
+
+Reply: the export reply plus `bytes`, `origin`, `layers` and, past 10
+layers, `warning`.
+
+| Status | When |
+|---|---|
+| 400 | Bad `name`; the origin is not a thin LV in `ABE_VG/ABE_THIN_POOL`; `bytes` smaller than the origin. |
+| 404 | No such origin. |
+| 409 | The origin is a base that is not sealed yet; `name` matched a smaller volume. |
+| 503 | No free port. |
+
+### /seal
+
+`GET /seal/<id>` unexports a base, drops its `abe_port` and `abe_client`
+tags and adds `abe_sealed`. Idempotent. Reply
+`{"id", "base", "sealed": true, "bytes"}`.
+
+- 400 `<id> is not a base volume`. 404 when there is no such volume.
+
+### /grow
+
+`GET /grow/<id>?bytes=N` grows the LV to N bytes (rounded up to a MiB,
+`lvextend`), then writes `1` to `revalidate_size` of every nvmet namespace
+exporting it, so a connected initiator sees the new size without
+reconnecting. Never shrinks: a smaller N does nothing. The filesystem is
+left alone. Reply `{"id", "from", "bytes", "revalidated"}`.
+
+- 404 when there is no such volume.
+- 409 when the kernel's nvmet has no `revalidate_size`. The LV has grown;
+  the initiator sees it after a reconnect.
+
+### /volumes
+
+`GET /volumes` lists every LV in the VG whose name is a volume id.
+
+| Field | Meaning |
+|---|---|
+| `id`, `nqn` | Volume id. |
+| `bytes` | Size. |
+| `port` | trsvcid while exported, else `null`. |
+| `traddr` | `ABE_ADVERTISE`. |
+| `used_bytes` | Allocated bytes: `bytes × data_percent` for thin, `bytes` for thick, `null` for an inactive thin LV. |
+| `data_percent` | Thin only. |
+| `origin` | The volume it was cloned from, while that still exists. |
+| `layers` | Snapshot layers beneath it: 0 plain, 1 clone, 2 clone of a clone. |
+| `warning` | Set past 10 layers. |
+| `base`, `sealed`, `name` | From the tags. |
+| `client` | Who the fence lets in right now; the `abe_client` tag when nft cannot be asked. |
+
+### /utilization
+
+`GET /utilization` reports the thin pool (or, without one, the VG):
+`vg`, `thin_pool`, `bytes`, `used_bytes`, `free_bytes`, `data_percent`,
+`metadata_percent`, `metadata_bytes`, `provisioned_bytes` (the sizes
+promised to thin volumes; may pass `bytes`), `vg_bytes`, `vg_free_bytes`,
+`volumes`, `max_layers`, `warnings` and `reexport` (the last
+[re-export summary](#reexport)). A 500 when the thin pool is missing or
+inactive.
+
+`warnings` lists every LV past 10 layers, and
+`N volume(s) exported with no client; closed until attached again` when
+the last pass left ports shut.
+
+### /reexport
+
+`GET /reexport` rebuilds the fence from the live exports and exports
+everything that is not exported. Reply:
+
+| Field | Meaning |
+|---|---|
+| `exported` | Exported in this pass. |
+| `already` | Were exported already. |
+| `failed` | Ids that could not be exported. |
+| `moved` | Exported on a port other than their `abe_port` tag. |
+| `closed` | Ids exported with no known client; their ports stay shut. |
+| `at` | RFC 3339 time of the pass. |
+
+### /qos
+
+`GET /qos`: `enabled` (false until the drive's capacity is known),
+`capacity_iops`, `capacity_source` (`ABE_IOPS_CAPACITY` or
+`measured <time>`), `total_ceiling_iops`, `contended`, and `volumes`, a
+map from id to `ceiling_iops`, `guarantee_iops`, `demand_iops`, `active`.
+
+`GET /qos/<id>`: `{"id", "enabled", "contended", "ceiling_iops",
+"guarantee_iops", "demand_iops"}`; the last three are `null` while the
+arbiter is off or has not seen the volume. Never a 404.
+
+abe never throttles anything itself. The initiator applies the ceiling.
+
+### /version
+
+`GET /version`: `{"version": "0.8.0", "features": [...], "tls": true}`.
+
+| Feature | Since | Meaning |
+|---|---|---|
+| `reexport` | 0.4.0 | Volumes come back after a restart. |
+| `ports` | 0.4.0 | Lowest free port, `abe_port` tag. |
+| `name` | 0.4.0 | `?name=` idempotency. |
+| `trim` | 0.4.0 | The fio region is trimmed afterwards. |
+| `tls` | 0.5.0 | The build speaks mutual TLS (`"tls"` says whether it is on). |
+| `fence` | 0.5.0 | Ports are fenced to the caller. |
+| `grow` | 0.7.2 | `/grow`. |
+| `base`, `clone` | 0.4.0 | Only with `ABE_THIN_POOL` set. |
+
+There is no feature flag for `/qos`; it exists from 0.7.0.
+
+## LVM tags
+
+Per-volume state lives in LVM tags on the LV, so it is in the VG metadata
+and survives reboots. abe keeps no state file for volumes.
+
+| Tag | Set by | Meaning |
+|---|---|---|
+| `abe_port=<n>` | every export | trsvcid it is exported on; re-export reuses it. |
+| `abe_client=<ipv4>` | every export to a caller, adoption | The address its port is open to. |
+| `abe_name=<name>` | `?name=` | Idempotency key. |
+| `abe_base=<image>` | `?base=` | It is the base for `<image>`. |
+| `abe_sealed` | `/seal` | A filled base: never exported, clone-only. |
+
+`lvs -o lv_name,lv_tags abe` shows them.
+
+## The nft table
+
+abe owns one nftables table and replaces it whole (`destroy table`, then
+the table, in one `nft -f` transaction, which needs nft 1.0.7 or later):
+
+```
+table inet abe {
+    set ports {
+        type inet_service
+        comment "nvmet ports exported by abe"
+    }
+    set allowed {
+        type ipv4_addr . inet_service
+        comment "client ip . nvmet port opened by abe"
+    }
+    chain input {
+        type filter hook input priority filter - 10; policy accept;
+        ip saddr . tcp dport @allowed  accept
+        tcp dport @ports  tcp flags & (syn | ack) == syn  reject with tcp reset
+        meta nfproto ipv6  tcp dport @ports  tcp flags & (syn | ack) == syn  reject with tcp reset
+    }
+}
+```
+
+[Network](network.md#the-port-fence) explains it.
+
+## Exit codes
+
+| Code | Why | What changed on the host |
+|---|---|---|
+| 2 | `ABE_PORT_MIN`/`ABE_PORT_MAX` invalid, or `ABE_LISTEN` does not parse. | Nothing. |
+| 3 | The TLS certificate, key or CA cannot be loaded. The log names the file. | Nothing. |
+| 1 | nvmet could not be set up. | Possibly `modprobe nvmet`. |
+| 4 | nft could not install `table inet abe`. | Ports reserved. |
+| 5 | The API could not be served (address in use, address not on this box). | Fence up, volumes re-exported. |
+| 101 | A Rust panic, for example mounting configfs failed. | Varies. |
+
+They are listed in the order startup checks them. systemd restarts abe 5 s
+after any exit (`Restart=always`, `RestartSec=5`).
+
+## Files and paths
+
+| Path | What |
+|---|---|
+| `/usr/bin/abe` | The daemon. |
+| `/usr/lib/systemd/system/abe.service` | The unit: `EnvironmentFile=-/etc/default/abe`, `RUST_LOG=info`, `LimitNOFILE=65536`, after `network-online.target`, `lvm2-monitor.service` and `nftables.service`. |
+| `/etc/default/abe` | Settings (a conffile: upgrades keep your copy). |
+| `/etc/abe/cert.pem`, `key.pem`, `ca.pem` | TLS defaults. |
+| `/etc/modules-load.d/abe.conf` | Written by postinst: `nvmet`, `nvmet-tcp`. |
+| `/var/lib/abe/drive.json` | Measured drive IOPS (`StateDirectory=abe`). |
+| `/usr/share/doc/abe/` | `README.md`, `CHANGELOG.md`, `SECURITY_AUDIT.md`. |
+| `/dev/<vg>/<id>` | A volume's LV. |
+| `/sys/kernel/config/nvmet/subsystems/<id>` | Its nvmet subsystem; namespace 1 is the LV. |
+| `/sys/kernel/config/nvmet/ports/<port>` | Its port: `addr_traddr`, `addr_trsvcid`, `addr_trtype=tcp`, `addr_adrfam=ipv4`. |
+| `/proc/sys/net/ipv4/ip_local_reserved_ports` | abe appends its port range at startup. |
+| `/proc/net/tcp` | Read for adoption. |
+| `/proc/pressure/io` | Read before measuring the drive. |
+| `/sys/module/nvme_core/parameters/io_timeout` | Caps the watchdog (30 s assumed if unreadable). |
+
+The package is `abe-block-exporter`. It depends on `lvm2`, `parted`,
+`fio` and `nftables`, and conflicts with Debian's unrelated game `abe`.
+
+## Limits
+
+Every limit and default, with what happens when you reach it. A limit
+that comes from elsewhere is marked *inherited*.
+
+### Exports and ports
+
+| Limit | Value | When reached |
+|---|---|---|
+| nvmet ports | 23000-23999: 1000 exports per box | `/configure`, `/clone`, `GET /id`: 503. At startup the volume stays unexported and is retried. |
+| Port choice | Lowest free; after a restart the `abe_port` port if free | — |
+| Subsystems, namespaces | One subsystem with namespace 1 per export | — |
+| Who may connect | One IPv4 address per port | Other SYNs get a TCP reset. |
+| Host NQN | Any (`attr_allow_any_host=1`) | The fence is the only gate. |
+
+### Volumes
+
+| Limit | Value | When reached |
+|---|---|---|
+| Default size | `10G` (`ABE_VOL_SIZE`) | — |
+| Smallest | 4 MiB for `bytes=`; `size=` is whatever lvcreate accepts | Rounded up. |
+| Largest | No cap in abe; free VG space (thick) or the pool's limits (thin) decide (*inherited*: lvcreate, lvmthin(7)) | 500 with lvcreate's message. |
+| Volume ids | 32 hex characters | Other LVs in the VG are ignored. |
+| `name`, `base` | 1-128 of `[A-Za-z0-9._+:-]` | 400. |
+| Same `name` again | The existing volume | 409 if it is smaller than asked. |
+| Grow | Up only | Smaller: no-op. No `revalidate_size`: 409. |
+| Snapshot layers | Warning past 10 | The clone is still made; deep chains read slower. |
+| Volumes per VG | No cap in abe | LVM metadata area (*inherited*: `pvcreate --metadatasize`). |
+| Thin pool metadata | The pool stops when it is full (*inherited*: lvmthin(7)) | abe does not refuse; watch `metadata_percent`. xdebbied stops placing at 85% data, 80% metadata. |
+
+### fio on each new volume
+
+| Limit | Value | When reached |
+|---|---|---|
+| Time | 3 s warm-up + 5 s measured | A create takes at least 8 s. |
+| Region | At most 1 GiB: from 0 on a raw volume, from 1 MiB inside partition 1 otherwise, 1 MiB clear of the end | — |
+| Smallest measured | 16 MiB region: raw volumes of 16 MiB, partitioned ones of 18 MiB | Smaller ones skip the check (`perf: null`). |
+| Afterwards | `blkdiscard` (thin) or `blkdiscard --zeroout` (thick) on the region | `perf.trimmed: false` if that failed. |
+
+### IOPS arbiter
+
+| Limit | Value |
+|---|---|
+| Drive capacity C | `ABE_IOPS_CAPACITY`, else measured once: 4k random writes, depth 32, 4 jobs, 10 s after 2 s, on a 4 GiB scratch LV `abe-qos-probe` |
+| Quiet drive to measure | PSI `some avg60` under 2% |
+| All exports together (T) | 80% of C |
+| One export | 80% of C |
+| Guarantee | `min(T / n / 2, C × 33% / n)`, n the active exports |
+| Shaping starts | Demand over 90% of T |
+| Headroom for a busy export | Demand × 1.25 |
+| Active | Any I/O in the last 12 samples (60 s at 5 s) |
+
+### Timeouts and concurrency
+
+| Limit | Value | When reached |
+|---|---|---|
+| Startup re-export wait | 90 s, retrying every 2 s | abe serves anyway and retries every 10 s in the background. |
+| LVM watchdog | 10 s `connecting`, looked at every 1 s | The controller is deleted. |
+| Watchdog cap | 5 s under `io_timeout` (30 s, *inherited*: `nvme_core`) | — |
+| Restart | 5 s after any exit | — |
+| Changes | One at a time (one process-wide lock) | Requests queue; fio and reads run outside it. |
+| Blocking work | 512 threads (*inherited*: tokio) | Work queues. |
+| Open files | 65,536 (`LimitNOFILE`) | — |
+
+### Not in abe
+
+- No disk encryption. abe exports plain LVs.
+- No bandwidth caps, only IOPS ceilings, applied by the initiator.
+- No NVMe/TCP queue settings on the target. The initiator picks them
+  (`nvme connect --nr-io-queues`; kernel default depth 128, *inherited*).
+- No metrics endpoint. `/utilization`, `/volumes` and `/qos` are the
+  readings; the journal has the rest.
