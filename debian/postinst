@@ -33,7 +33,7 @@ EOF
         echo "     Example: pvcreate /dev/vdb && vgcreate abe /dev/vdb"
         echo "  2. a server certificate, key and client CA at /etc/abe/{cert,key,ca}.pem"
         echo "     (or ABE_TLS_CERT / ABE_TLS_KEY / ABE_TLS_CA in /etc/default/abe);"
-        echo "     see /usr/share/doc/abe/README.md, section TLS"
+        echo "     see https://github.com/briankmatheson/abe/blob/main/docs/network.md#the-api-listener-and-tls"
         echo ""
         ;;
         
