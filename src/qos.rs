@@ -9,9 +9,10 @@
 //! Policy, with C the drive's IOPS (`ABE_IOPS_CAPACITY`), every
 //! `ABE_QOS_INTERVAL_SECS` (5):
 //!
-//! - **guarantee** g, the same for every active volume: half its fair share
-//!   of the ceiling, and never so much that the guarantees together pass
-//!   `ABE_QOS_GUARANTEE_PCT` (33) of C: `g = min(T / n / 2, C * 33% / n)`,
+//! - **guarantee** g, the same for every active volume:
+//!   `ABE_QOS_GUARANTEE_IOPS` (250), lowered to half its fair share of the
+//!   ceiling and so that the guarantees together never pass
+//!   `ABE_QOS_GUARANTEE_PCT` (33) of C: `g = min(250, T / n / 2, C * 33% / n)`,
 //!   n the active volumes, T the total below.
 //! - **per-volume ceiling** at most `ABE_QOS_CEILING_PCT` (80) of C, so one
 //!   volume can burst to most of the drive while the others are quiet.
@@ -54,6 +55,7 @@ const HEADROOM: f64 = 1.25;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Params {
     pub capacity: f64,
+    pub guarantee_iops: f64,
     pub guarantee_pct: f64,
     pub ceiling_pct: f64,
 }
@@ -75,6 +77,7 @@ impl Params {
     pub fn with_capacity(capacity: f64) -> Self {
         Self {
             capacity,
+            guarantee_iops: env_num("ABE_QOS_GUARANTEE_IOPS").unwrap_or(250.0),
             guarantee_pct: env_num("ABE_QOS_GUARANTEE_PCT").unwrap_or(33.0).min(100.0),
             ceiling_pct: env_num("ABE_QOS_CEILING_PCT").unwrap_or(80.0).min(100.0),
         }
@@ -109,7 +112,10 @@ pub fn allocate(
     let n = active.len().max(1) as f64;
     let total = p.total();
     let vmax = p.per_volume_max();
-    let g = (total / n / 2.0).min(p.capacity * p.guarantee_pct / 100.0 / n);
+    let g = p
+        .guarantee_iops
+        .min(total / n / 2.0)
+        .min(p.capacity * p.guarantee_pct / 100.0 / n);
     let busy: f64 = demand
         .iter()
         .filter(|(id, _)| active.contains(*id))
@@ -360,8 +366,8 @@ async fn run(nvmet: String, p: Params, source: String) {
         .filter(|v| *v > 0)
         .unwrap_or(5);
     info!(
-        "qos: {} IOPS drive ({source}); volumes together at most {}%, each at most {}%, guarantees together at most {}%; every {secs}s",
-        p.capacity, p.ceiling_pct, p.ceiling_pct, p.guarantee_pct
+        "qos: {} IOPS drive ({source}); volumes together at most {}%, each at most {}%, guarantee {} IOPS each, together at most {}%; every {secs}s",
+        p.capacity, p.ceiling_pct, p.ceiling_pct, p.guarantee_iops, p.guarantee_pct
     );
     {
         let mut s = Sampler {
@@ -417,6 +423,7 @@ mod tests {
     fn p() -> Params {
         Params {
             capacity: 32000.0,
+            guarantee_iops: f64::INFINITY,
             guarantee_pct: 33.0,
             ceiling_pct: 80.0,
         }
@@ -449,6 +456,21 @@ mod tests {
         // few active: 2 → fair 12800, half 6400; 33% split 5280.
         let (dm, a) = vols(&[("a", 1.0), ("b", 1.0)]);
         assert_eq!(allocate(&p(), &dm, &a)["a"].guarantee_iops, 5280);
+    }
+
+    #[test]
+    fn guarantee_is_at_most_the_fixed_iops() {
+        let q = Params {
+            guarantee_iops: 250.0,
+            ..p()
+        };
+        let (dm, a) = vols(&[("a", 1.0), ("b", 1.0)]);
+        assert_eq!(allocate(&q, &dm, &a)["a"].guarantee_iops, 250);
+        // many volumes: the percentage split is lower still and wins.
+        let d: Vec<(String, f64)> = (0..60).map(|i| (format!("v{i}"), 10.0)).collect();
+        let d: Vec<(&str, f64)> = d.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+        let (dm, a) = vols(&d);
+        assert_eq!(allocate(&q, &dm, &a)["v0"].guarantee_iops, 176);
     }
 
     #[test]
