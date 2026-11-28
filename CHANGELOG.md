@@ -2,6 +2,53 @@
 
 ## Unreleased
 
+### Claims: one holder per volume, and the old one cut off (xdebbie #64)
+
+A second box started duplicates of the first box's VMs; one had an abe
+disk, and with 0.9 both boxes could write it. Now:
+
+- `POST /claim/<id>` with `{"holder", "vm", "expect_epoch", "hostnqn"}`:
+  a compare-and-set on the volume's claim epoch. 200 with the export
+  reply plus `epoch`, `holder`, `vm`, `since`, `hostnqn`; 409 with the
+  current claim; 503 if the old holder could not be cut in time (port
+  closed). `GET /claim/<id>` reads it. Feature `claim` in `/version`;
+  `/volumes` shows `epoch` and `holder`. The claim is kept in new tags
+  `abe_epoch`, `abe_holder`, `abe_vm`, `abe_since`, `abe_hostnqn`.
+- Every holder change is a handover: record the claim, close the port in
+  one nft transaction, tear down nvmet's controllers (unlink the port's
+  subsystem, wait until the queue sockets are released, which the kernel
+  does only after their in-flight requests completed, cycle the
+  namespace, set `allowed_hosts`, link again), then admit the new
+  address in one transaction. The claim answers only after all of it.
+  Every connection on the port blips once.
+- `GET /id` (and `?name=`/`?base=` retries) from another address is an
+  implicit claim: same handover, epoch + 1, holder cleared, logged as
+  `UNCLAIMED FENCE MOVE`. `ABE_FENCE_REQUIRE_CLAIM=1` makes it a 409
+  (off by default for xdebbied versions that do not claim).
+  `ABE_FENCE_CUT_SECS` (10) bounds the wait for the old connections.
+- The fence resets established connections from addresses no longer
+  admitted (`ct direction original` rule), not only new SYNs; a local
+  initiator's SYN-ACK is still never reset. The table now needs
+  conntrack (nft loads it).
+- The fence keeps one address per port: every change is one transaction
+  that removes everything on the port first, read back after. 0.9's set
+  parser kept one element per port, so a second one would have survived
+  closing the port.
+- Each re-export pass (startup, `GET /reexport`) cuts anyone still
+  connected to a port who is not its client, and re-applies a claimed
+  host NQN.
+- **Upgrade note:** a session that 0.9 let survive a move is cut on the
+  first re-export pass after the upgrade. Before upgrading, compare
+  `ss -tn state established '( sport >= :23000 and sport <= :23999 )'`
+  with the `client` of each volume in `/volumes`.
+- Tests: the compare-and-set (16 racing claimers, one wins), the claim
+  through tags and back (a restart), the handover's order (nothing is
+  admitted after a failed step), golden nft transactions, the nvmet cut
+  on a fake configfs, and the fence with real sockets in a network
+  namespace (an established connection from the old address is reset and
+  nothing it sends after the handover arrives). `tests/fence-handover.sh`
+  does the real thing against nvmet on one box with two addresses.
+
 - IOPS arbiter: each active volume's guarantee is at most
   `ABE_QOS_GUARANTEE_IOPS` (default 250), then lowered as before to half its
   fair share and its part of `ABE_QOS_GUARANTEE_PCT` of the drive. On a

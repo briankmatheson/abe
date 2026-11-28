@@ -37,6 +37,8 @@ as unset for the variables marked *empty = default*.
 | `ABE_PORT_MIN` | `23000` | Lowest nvmet TCP port. |
 | `ABE_PORT_MAX` | `23999` | Highest. abe exits 2 unless `1 <= min <= max <= 65535`. |
 | `ABE_NFT` | `nft` on `PATH`, else `/usr/sbin/nft` | The nft binary for the port fence (*empty = default*). |
+| `ABE_FENCE_REQUIRE_CLAIM` | `0` | `1` (or `on`, `true`, `yes`): a port moves to another address only through `POST /claim`; `GET /id` and retries from another address are a 409. |
+| `ABE_FENCE_CUT_SECS` | `10` | How long a handover waits for the old holder's nvmet connections to go before it answers 503 with the port closed. |
 | `ABE_REEXPORT_WAIT` | `90` | Seconds startup keeps retrying the re-export pass while the listen address is missing (`EADDRNOTAVAIL`). |
 
 ### New-volume fio check
@@ -96,6 +98,7 @@ v4-mapped) is a 400: `fence needs an IPv4 client address`.
 | GET | [`/utilization`](#utilization) | Pool or VG usage |
 | GET | [`/reexport`](#reexport) | Run the re-export pass now |
 | GET | [`/qos`](#qos), `/qos/<id>` | IOPS ceilings |
+| GET, POST | [`/claim/<id>`](#claim) | Read or take a volume's claim |
 | GET | [`/version`](#version) | Version and features |
 
 ### The export reply
@@ -154,6 +157,52 @@ then `lvremove`. Works on a base; its clones keep their data. Reply: the
 export reply with `message: "deleted <id>"` and the port it had.
 
 - 404 only when there is neither an export nor an LV.
+
+`GET /id` from an address other than the volume's client is an implicit
+[claim](#claim): the epoch goes up, the holder is cleared, and the old
+client is cut off before the caller is admitted. With
+`ABE_FENCE_REQUIRE_CLAIM=1` it is a 409 that says to claim instead.
+
+### /claim
+
+`GET /claim/<id>`: the claim as it stands.
+
+```json
+{"epoch": 2, "holder": "eyrie-5", "vm": "VM_UUID",
+ "since": "2026-11-28T10:00:00Z", "client": "10.22.5.1", "hostnqn": null}
+```
+
+A volume never claimed is `{"epoch": 0, "holder": null, ...}`; after an
+implicit claim `holder` is null and `client` is the address.
+
+`POST /claim/<id>` with a JSON body (`Content-Type: application/json`;
+without it axum answers 415, and a body that does not parse is a 400 or
+422 with a plain-text reason):
+
+| Field | Required | Meaning |
+|---|---|---|
+| `holder` | yes | The claimer's name (a box), `[A-Za-z0-9._+:-]{1,128}`. |
+| `expect_epoch` | yes | The epoch the claimer last saw. |
+| `vm` | no | What it is for, same characters. |
+| `hostnqn` | no | The only NVMe host NQN nvmet will admit (`nqn.…`, `[A-Za-z0-9._:-]`, at most 223 bytes). Without it any host NQN is admitted. |
+
+The client address is the request's source, as for every export.
+
+- **200**: `expect_epoch` was the epoch. The reply is the export reply
+  plus the claim: `epoch` (`expect_epoch + 1`), `holder`, `vm`, `since`,
+  `hostnqn`, and `client` (the caller). The volume is exported if it was
+  not. The old holder's connections are gone and its in-flight I/O is
+  done before this is sent; see
+  [Network](network.md#claims-one-holder-at-a-time).
+- **409**: someone else's epoch. `{"error": "...", "epoch", "holder",
+  "vm", "since", "client", "hostnqn"}`: the claim as it stands. If
+  `holder` (and `vm`) are yours, an earlier claim of yours landed and its
+  reply was lost.
+- **503**: the claim is recorded but the old connections did not go in
+  time (`ABE_FENCE_CUT_SECS`), or another step after the record failed.
+  The port is closed to everyone. Retry with the epoch in the message.
+- 400 for a bad field or an IPv6 caller, 404 for no such volume, 409 for
+  a sealed base.
 
 ### /clone
 
@@ -268,6 +317,7 @@ abe never throttles anything itself. The initiator applies the ceiling.
 | `tls` | 0.5.0 | The build speaks mutual TLS (`"tls"` says whether it is on). |
 | `fence` | 0.5.0 | Ports are fenced to the caller. |
 | `grow` | 0.7.2 | `/grow`. |
+| `claim` | 0.10.0 | `/claim`, and handovers that cut the old holder. |
 | `base`, `clone` | 0.4.0 | Only with `ABE_THIN_POOL` set. |
 
 There is no feature flag for `/qos`; it exists from 0.7.0.
@@ -284,6 +334,11 @@ and survives reboots. abe keeps no state file for volumes.
 | `abe_name=<name>` | `?name=` | Idempotency key. |
 | `abe_base=<image>` | `?base=` | It is the base for `<image>`. |
 | `abe_sealed` | `/seal` | A filled base: never exported, clone-only. |
+| `abe_epoch=<n>` | claims, implicit claims | The claim epoch; absent is 0. |
+| `abe_holder=<name>` | claims | Who holds it; cleared by an implicit claim. |
+| `abe_vm=<vm>` | claims | What it was claimed for. |
+| `abe_since=<rfc3339>` | claims, implicit claims | When. |
+| `abe_hostnqn=<nqn>` | claims with `hostnqn` | The only host NQN nvmet admits; re-applied at every re-export. |
 
 `lvs -o lv_name,lv_tags abe` shows them.
 
@@ -305,6 +360,7 @@ table inet abe {
     chain input {
         type filter hook input priority filter - 10; policy accept;
         ip saddr . tcp dport @allowed  accept
+        tcp dport @ports  ct direction original  reject with tcp reset
         tcp dport @ports  tcp flags & (syn | ack) == syn  reject with tcp reset
         meta nfproto ipv6  tcp dport @ports  tcp flags & (syn | ack) == syn  reject with tcp reset
     }
@@ -361,8 +417,8 @@ that comes from elsewhere is marked *inherited*.
 | nvmet ports | 23000-23999: 1000 exports per box | `/configure`, `/clone`, `GET /id`: 503. At startup the volume stays unexported and is retried. |
 | Port choice | Lowest free; after a restart the `abe_port` port if free | — |
 | Subsystems, namespaces | One subsystem with namespace 1 per export | — |
-| Who may connect | One IPv4 address per port | Other SYNs get a TCP reset. |
-| Host NQN | Any (`attr_allow_any_host=1`) | The fence is the only gate. |
+| Who may connect | One IPv4 address per port | Other packets to the port get a TCP reset, established or not. |
+| Host NQN | Any (`attr_allow_any_host=1`), or the one a claim names | A host NQN is not a secret; the fence is the real gate. |
 
 ### Volumes
 

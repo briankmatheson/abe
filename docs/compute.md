@@ -102,14 +102,18 @@ data stays on the same abe; only the fence moves.
 
 1. Stop using the disk on the old box and disconnect it:
    `sudo nvme disconnect -n VOLUME_ID`.
-2. From the new box, call `GET /id/VOLUME_ID`. The port is now open to
-   the new box and shut to the old one.
+2. From the new box, claim it: `GET /claim/VOLUME_ID` for the epoch, then
+   `POST /claim/VOLUME_ID` with `{"holder": "NEW_BOX", "vm": "VM_UUID",
+   "expect_epoch": EPOCH}`. (`GET /id/VOLUME_ID` still works, unless
+   `ABE_FENCE_REQUIRE_CLAIM` is on.)
 3. Connect from the new box with the same `nvme connect` line.
 
-The fence judges only new connections. If the old box did not
-disconnect, its session keeps working until it next reconnects, and then
-it is refused. Two boxes writing one disk at once will corrupt it, so
-always disconnect first.
+If the old box did not disconnect, abe cuts it: its connections are reset
+and nvmet's controllers for them deleted, and every write it had in
+flight has finished before the claim answers. Nothing it sends after
+that reaches the disk. Its initiator will try to reconnect and be
+refused. A 409 means someone else claimed it since you read the epoch:
+read the claim and decide, do not just retry with the new epoch.
 
 What does **not** exist yet:
 
