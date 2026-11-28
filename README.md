@@ -18,6 +18,9 @@ VMs and Aviary's Kubernetes volumes (abe-csi), and it works fine on its own.
 - **Mutual TLS.** A client certificate signed by your CA is the only key.
 - **A port per export, fenced.** Each volume gets its own TCP port in
   23000-23999, open only to the address that asked for it.
+- **One holder at a time.** `POST /claim/<id>` takes a volume with a
+  compare-and-set on its epoch; the old holder's connections are cut,
+  and their in-flight writes finished, before the new holder is let in.
 - **Nothing to lose on reboot.** Metadata lives in LVM tags; abe exports
   everything again when it starts.
 

@@ -1,7 +1,8 @@
 # ABE Security Audit
 
-Revised for 0.5.0. The original audit (0.1) is kept at the bottom with
-each finding's status; the first section is what matters now.
+Revised for 0.5.0, with claims and handovers (Unreleased, 0.10) added
+below. The original audit (0.1) is kept at the bottom with each
+finding's status; the first sections are what matters now.
 
 ## Controls in 0.5.0
 
@@ -50,19 +51,95 @@ What the fence does **not** do:
   first pass, exactly one established connection to the port is
   adopted; otherwise the port stays closed until the next `GET /id`.
   The adoption trusts whoever was connected at that moment.
-- Only new connection attempts (bare SYNs) are judged. A session that
-  was established while its address was allowed keeps running after the
-  port is moved to another client until it reconnects; `GET /id` from
-  the new client does not cut the old one. The reason is correctness
-  for local initiators: both directions of a local connection pass the
-  input hook, and resetting anything but SYNs would reset a SYN-ACK
-  back to an ephemeral port that happens to be exported. The default
-  range 23000-23999 is outside the ephemeral range, and abe reserves
-  it anyway (`net.ipv4.ip_local_reserved_ports`).
+- *(0.5 to 0.9; fixed in 0.10, see below)* Only new connection attempts
+  (bare SYNs) were judged, so a session established while its address
+  was allowed kept running after the port moved to another client, and
+  `GET /id` from the new client did not cut the old one.
 - The fence is keyed on exported ports, not the configured range, so a
   port left over from an earlier range stays fenced after the change.
 - Other base chains on `input` still run (`accept` only ends abe's
   chain); abe never widens another table's policy.
+
+## Claims and handovers (0.10)
+
+xdebbie issue #64: a second box started duplicates of the first box's
+VMs, one of them with an abe disk. With 0.9 both boxes could write that
+disk: the fence moved to whoever called `GET /id` last, and the old
+box's established NVMe/TCP session was never cut.
+
+### What the fence now guarantees
+
+- **One holder per volume.** `POST /claim/<id>` is a compare-and-set on
+  an epoch kept in the volume's LVM tags (durable across restarts and
+  reboots) and run under the process-wide lock. Of two claimers that saw
+  the same epoch exactly one wins; the other gets 409 and the current
+  claim. An unclaimed move (`GET /id` from another address) also bumps
+  the epoch, so it cannot slip between another claimer's read and its
+  claim. `ABE_FENCE_REQUIRE_CLAIM=1` refuses unclaimed moves.
+- **One address per port.** The `allowed` set's type
+  (`ipv4_addr . inet_service`) would hold two clients for one port, and
+  0.9's parser kept only one per port, so a second element would have
+  survived a close. Every change is now one nft transaction that deletes
+  every element for the port and adds at most one, then reads the set
+  back; anything else closes the port and fails the request.
+- **The old holder is cut before the new one is admitted**, and the
+  claim answers only after: claim recorded, port closed (one
+  transaction), nvmet controllers torn down by removing the port's
+  subsystem link, abe waits until no queue socket on the port has an
+  owner, the namespace is disabled and enabled again, `allowed_hosts`
+  set, link restored, then the new address admitted (one transaction).
+  Kernel sources (mainline `drivers/nvme/target/`, read 2026-11-28, no
+  tag pinned): removing the link calls `nvmet_port_del_ctrls`, which
+  calls `delete_ctrl` for every controller of the subsystem on that port;
+  `nvmet_tcp_delete_ctrl` shuts each queue socket down; the queue's
+  release work runs `nvmet_sq_destroy` (kill the queue's percpu ref,
+  wait for every request on it) *before* `fput` of the socket's file. So
+  "no owned socket left" means "every request from those queues has
+  completed". `nvmet_ns_disable` then waits for every request still
+  holding the namespace. No write from the old holder can complete after
+  the claim returns.
+- **Established connections are reset on the data path too.** The chain
+  resets every packet of a connection *to* an exported port
+  (`ct direction original`) from an address not admitted, so the old
+  holder's next packet after step 2 is answered with a reset, before
+  nvmet's teardown. A local initiator's SYN-ACK is `ct direction reply`
+  and passes. Tested with real sockets in a network namespace
+  (`fence_handover_resets_the_old_connection_in_a_namespace`).
+- **A crash in the middle comes back safe.** The claim is recorded
+  first, so a restarted abe fences to the new holder, and every re-export
+  pass cuts anyone still connected to a port who is not its client.
+- **Optionally, one host NQN.** A claim with `hostnqn` sets
+  `attr_allow_any_host` 0 and `allowed_hosts` to that one host.
+
+### What it does not guarantee
+
+- **Two holders that both believe they hold the claim.** The claim is
+  exclusive at abe, not in the cluster: the loser must stop its VM when
+  it gets a 409 (or loses its disk). abe cannot stop a VM; it only makes
+  sure a cut-off VM's writes go nowhere.
+- **Writes the old holder had already completed.** Everything acked
+  before the cut is on the disk; a VM that keeps running on the old box
+  sees its disk fail and may have written a partial state the new holder
+  then sees. That is a crash-consistent image, the same as a power cut.
+- **Who the holder is.** The claim's `holder` and `vm` are names the
+  caller gives; any client certificate may claim any volume. The
+  compare-and-set stops races and stale leaders, not a malicious client.
+- **Source addresses** are still trusted as before (see above), and a
+  host NQN is not a secret.
+- **Packets conntrack does not see** (a `notrack` rule elsewhere) are
+  not reset by the data-path rule; nvmet's teardown still cuts them.
+- **A cut that does not finish.** If the old sockets are not gone after
+  `ABE_FENCE_CUT_SECS`, the claim answers 503 and the port stays closed
+  to everyone: safe, but nobody has the disk until a retry succeeds.
+- **The cut blips everyone on the port**, including a new holder that
+  was already connected; initiators reconnect (xdebbie uses
+  `--ctrl-loss-tmo -1`).
+- **Unclaimed moves** stay allowed by default for old xdebbied
+  versions; until `ABE_FENCE_REQUIRE_CLAIM=1` is set, the last caller of
+  `GET /id` still wins (but the loser is now cut).
+- The nvmet steps were verified against kernel source and the manual
+  test `tests/fence-handover.sh`; CI has no nvmet and runs only the unit
+  and namespace tests.
 
 ### Input validation
 

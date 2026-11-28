@@ -33,6 +33,18 @@
 # asked for it (table inet abe).
 #ABE_NFT=/usr/sbin/nft
 
+# Claims (POST /claim/<id>). With ABE_FENCE_REQUIRE_CLAIM=1 a port moves to
+# another address only through a claim: GET /id, ?name= and ?base= retries
+# from an address other than the volume's client are a 409. Off by default
+# so xdebbied versions that do not claim keep working; their moves are
+# implicit claims (epoch + 1, logged as UNCLAIMED FENCE MOVE). Turn it on
+# once every xdebbied that talks to this abe claims.
+#ABE_FENCE_REQUIRE_CLAIM=0
+# Seconds a handover waits for the old holder's nvmet connections to go
+# (default 10). Past that the claim answers 503 and the port stays closed
+# to everyone until the claim is retried.
+#ABE_FENCE_CUT_SECS=10
+
 # nvmet TCP port range for exports (defaults: 23000-23999). Each export takes
 # the lowest free port; /configure answers 503 when the range is full.
 #ABE_PORT_MIN=23000

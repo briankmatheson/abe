@@ -55,8 +55,10 @@ ABE_TRADDR=10.22.1.1
 ABE_ADVERTISE=10.22.1.1
 ```
 
-nvmet accepts any host NQN (`attr_allow_any_host` is 1). The fence below
-is the only thing deciding who may connect.
+nvmet accepts any host NQN (`attr_allow_any_host` is 1) unless a
+[claim](#claims-one-holder-at-a-time) names one. The fence below decides
+who may connect; a host NQN is not a secret, so restricting it guards
+against mistakes (a confused box), not against an attacker.
 
 ## The port range
 
@@ -99,9 +101,13 @@ abe owns one nftables table, `inet abe`, with two sets:
 - `allowed`: `client ip . port` pairs.
 
 Its input chain (priority `filter - 10`) accepts a packet whose source
-and port are in `allowed`, and answers any other new connection (a bare
-SYN) to a port in `ports` with a TCP reset. IPv6 to those ports is always
-reset. The full table is in the [reference](reference.md#the-nft-table).
+and port are in `allowed`. Any other packet of a connection *to* a port in
+`ports` (conntrack's `ct direction original`) gets a TCP reset, so a
+client that the port was taken away from is cut on its next packet, even
+if its connection was already established. Any other new connection (a
+bare SYN) is reset too, which covers packets conntrack does not track.
+IPv6 to those ports is always reset. The rules need conntrack, which nft
+loads with the table. The full table is in the [reference](reference.md#the-nft-table).
 
 See it with:
 
@@ -125,17 +131,71 @@ How the fence follows the volumes:
 2. A new export is opened to its caller right after nvmet is set up. If
    the fence cannot be opened, the export is torn down and the request
    fails: a volume nobody can reach is worse than an error.
-3. `GET /id/<id>` on an exported volume moves its port to the caller.
-   The old client's session keeps running, because only new connections
-   are judged; it loses access at its next reconnect.
+3. A [claim](#claims-one-holder-at-a-time), or `GET /id/<id>` from
+   another address, moves the port: the old client's connections are
+   cut and their in-flight I/O finished before the new one is admitted.
 4. A delete or a seal closes the port before the export goes.
 5. Every re-export pass replaces the whole table in one transaction.
 
 The caller is recorded in the volume's `abe_client` tag, and `/volumes`
 shows who the fence lets in now as `client`.
 
-Only SYNs are rejected, so an initiator on the abe box itself works: the
-SYN-ACK back to it passes the same input hook and is never reset.
+An initiator on the abe box itself works: the SYN-ACK back to it passes
+the same input hook, but it belongs to a connection the initiator
+started (`ct direction reply`) and is never reset.
+
+### Claims: one holder at a time
+
+Every volume has a **claim**: an epoch that only goes up, a holder (a box
+name), the VM it is for, since when, the client address and optionally
+the one host NQN nvmet admits. It is kept in LVM tags (`abe_epoch`,
+`abe_holder`, `abe_vm`, `abe_since`, `abe_client`, `abe_hostnqn`), so it
+survives restarts and reboots. A volume nobody claimed is at epoch 0.
+
+`POST /claim/<id>` with `{"holder": "eyrie-5", "vm": "VM_UUID",
+"expect_epoch": N}` is a compare-and-set under abe's one lock: if `N` is
+the epoch now, the caller gets epoch `N+1` and the port; otherwise the
+answer is 409 with the claim as it stands. Of two boxes that both saw
+epoch `N` (a split brain), exactly one wins. The details are in the
+[reference](reference.md#claim).
+
+When the holder changes, abe answers only after these steps, in order:
+
+1. The new claim is written to the tags. A crash after this comes back
+   fenced to the new holder.
+2. The port is closed in one nft transaction: nobody is admitted, and
+   the old holder's established connections are reset on their next
+   packet.
+3. nvmet's controllers are torn down: abe removes the port's subsystem
+   link (the kernel deletes every controller on it, shuts their sockets
+   and stops listening), waits until no queue socket is left on the port
+   (the kernel releases one only after the queue's in-flight requests are
+   done), disables and re-enables the namespace (which waits for every
+   request still holding it), sets `allowed_hosts`, and links the
+   subsystem again. Every connection on the port blips, including the
+   new holder's, if it was already connected.
+4. The new address is admitted in one nft transaction that also removes
+   anything else on the port.
+
+If step 3 does not finish within `ABE_FENCE_CUT_SECS` (10), the claim
+answers 503, the port stays closed to everyone, and the holder retries
+with the new epoch. A claim that changes nothing (same holder, same
+address, nobody else connected) skips the cut.
+
+`GET /id` (and `?name=`/`?base=` retries) from another address is an
+**implicit claim**: the same steps, the epoch goes up, the holder becomes
+unknown, and abe logs `UNCLAIMED FENCE MOVE`. With
+`ABE_FENCE_REQUIRE_CLAIM=1` it is a 409 instead. Turn that on once every
+xdebbied that talks to this abe claims.
+
+At each re-export pass (startup, `GET /reexport`) abe also cuts anyone
+still connected to a port who is not its client: a session from before a
+move, or from before an abe that cut.
+
+The fence admits at most one address per port. The set's type would
+allow two, so every change is one transaction that removes whatever is
+on the port first, and abe reads the set back afterwards: anything but
+the one address it meant closes the port and fails the request.
 
 ### Adopting old exports
 

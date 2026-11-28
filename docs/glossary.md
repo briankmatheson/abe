@@ -18,7 +18,7 @@ initiators to connect to (`traddr`). [Network](network.md#nvmet-listen-and-adver
 **allowed**: the nft set of `client ip . port` pairs the fence lets in.
 [Network](network.md#the-port-fence)
 
-**API**: abe's HTTPS interface on `ABE_LISTEN`, eleven routes.
+**API**: abe's HTTPS interface on `ABE_LISTEN`, twelve routes.
 [Reference](reference.md#api)
 
 **base**: a raw volume tagged `abe_base=<image>` that holds one disk
@@ -39,6 +39,10 @@ from the CA is the right to create and delete volumes.
 
 **client**: the IPv4 address a volume's port is open to: the source of
 the last call that exported it. Tag `abe_client`. [Network](network.md#the-port-fence)
+
+**claim**: who holds a volume: epoch, holder, VM, since, client and
+host NQN, kept in tags. Taken with `POST /claim/<id>`.
+[Network](network.md#claims-one-holder-at-a-time)
 
 **clone**: a thin snapshot of a volume, exported as a new volume. Shares
 blocks with its origin until either writes. [Storage](storage.md#bases-and-clones)
@@ -62,6 +66,9 @@ ceilings are being shaped. [Reference](reference.md#qos)
 **device_uuid**: the namespace UUID abe sets to the volume id, which
 gives `/dev/disk/by-id/nvme-uuid.<id>`. [Compute](compute.md#attach-a-disk-by-hand)
 
+**epoch**: a volume's claim number; it goes up by one at every claim and
+implicit claim. Tag `abe_epoch`. [Reference](reference.md#claim)
+
 **exit code**: why abe stopped at startup: 1, 2, 3, 4 or 5.
 [Reference](reference.md#exit-codes)
 
@@ -72,13 +79,20 @@ namespace 1 and a port. [Network](network.md#nvmet-listen-and-advertise-addresse
 abe can do. [Reference](reference.md#version)
 
 **fence (port fence)**: abe's nftables table `inet abe`, which lets only a
-volume's client open a connection to its port. [Network](network.md#the-port-fence)
+volume's client talk to its port: anyone else's new or established
+connection is reset. [Network](network.md#the-port-fence)
 
 **fio check**: the 8-second write test on each new volume; its result is
 `perf`. [Storage](storage.md#the-fio-check)
 
 **guarantee**: the IOPS every active export gets however busy the others
 are. [Storage](storage.md#sharing-the-drive-iops-ceilings)
+
+**handover**: a change of a volume's holder: record the claim, close the
+port, cut, admit the new client. [Network](network.md#claims-one-holder-at-a-time)
+
+**holder (claim)**: the box that holds a volume's claim, tag `abe_holder`.
+[Reference](reference.md#claim)
 
 **holder**: a device-mapper partition mapping that udev makes on a
 partitioned LV and abe removes before `lvremove`. [Storage](storage.md#delete-a-volume)
@@ -168,7 +182,8 @@ clone-only. [Storage](storage.md#bases-and-clones)
 [Reference](reference.md#files-and-paths)
 
 **tag**: an LVM tag on a volume's LV; abe's are `abe_port`,
-`abe_client`, `abe_name`, `abe_base`, `abe_sealed`. [Reference](reference.md#lvm-tags)
+`abe_client`, `abe_name`, `abe_base`, `abe_sealed` and the claim's
+`abe_epoch`, `abe_holder`, `abe_vm`, `abe_since`, `abe_hostnqn`. [Reference](reference.md#lvm-tags)
 
 **target**: the exporting side of NVMe-oF: nvmet on the abe box.
 [Network](network.md)
@@ -222,11 +237,19 @@ name). [Storage](storage.md#the-fio-check)
 **close**: shut a port in the fence; done on delete, seal and when no
 client is known. [Network](network.md#the-port-fence)
 
+**claim (verb)**: take a volume with a compare-and-set on its epoch,
+`POST /claim/<id>`. An implicit claim is `GET /id` from another address.
+[Network](network.md#claims-one-holder-at-a-time)
+
 **configure**: create a volume (or a base) and export it,
 `GET /configure`. [Storage](storage.md#make-a-volume)
 
 **connect**: attach an export from an initiator, `nvme connect`.
 [Compute](compute.md#attach-a-disk-by-hand)
+
+**cut**: tear down every nvmet controller on a port and wait for its
+in-flight I/O, with the port closed; the third step of a handover.
+[Network](network.md#claims-one-holder-at-a-time)
 
 **create**: make a volume. In the API that is configure or clone.
 [Storage](storage.md#make-a-volume)
@@ -255,8 +278,8 @@ which deletes nothing. [Compute](compute.md#attach-a-disk-by-hand)
 **measure**: run fio once on a scratch LV to learn the drive's IOPS.
 [Storage](storage.md#sharing-the-drive-iops-ceilings)
 
-**move (a consumer)**: call `GET /id` from another box so the fence opens
-there. Moving data between abes does not exist yet.
+**move (a consumer)**: claim a volume from another box (or call `GET /id`
+there) so the fence opens there and the old box is cut. Moving data between abes does not exist yet.
 [Compute](compute.md#moving-a-consumer-to-another-box)
 
 **open**: let a client in on a port (`fence_open`). [Network](network.md#the-port-fence)

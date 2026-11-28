@@ -22,6 +22,7 @@ use std::str;
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
+mod claim;
 mod qos;
 //use env_inventory;
 
@@ -297,6 +298,15 @@ fn reserved_ports_update(have: &str, min: u16, max: u16) -> Option<String> {
 /// without the flags test the SYN-ACK back to it (dport = that port,
 /// not in `allowed`) would be reset and the connect would time out.
 /// `reserve_ports` keeps the kernel from handing out the range too.
+///
+/// Connections that are already established are judged by conntrack
+/// instead: every packet of a connection *to* an exported port
+/// (`ct direction original`) from an address not in `allowed` is reset.
+/// That cuts a client the port was taken away from on its next packet,
+/// before nvmet's controllers are torn down. The SYN-ACK to a local
+/// initiator is `ct direction reply` and passes. A packet conntrack has
+/// no entry for (`notrack`) is not matched by it; the SYN rule and
+/// nvmet's teardown (`claim::cut`) still apply.
 fn fence_script(ports: &[u16], elements: &[(Ipv4Addr, u16)]) -> String {
     let set = |items: Vec<String>| {
         if items.is_empty() {
@@ -326,6 +336,7 @@ fn fence_script(ports: &[u16], elements: &[(Ipv4Addr, u16)]) -> String {
         "    chain input {".to_string(),
         "        type filter hook input priority filter - 10; policy accept;".to_string(),
         "        ip saddr . tcp dport @allowed  accept".to_string(),
+        "        tcp dport @ports  ct direction original  reject with tcp reset".to_string(),
         "        tcp dport @ports  tcp flags & (syn | ack) == syn  reject with tcp reset".to_string(),
         "        meta nfproto ipv6  tcp dport @ports  tcp flags & (syn | ack) == syn  reject with tcp reset"
             .to_string(),
@@ -356,39 +367,56 @@ fn fence_install(ports: &[u16], elements: &[(Ipv4Addr, u16)]) -> Result<()> {
     Ok(())
 }
 
-/// Under OPS: `port` is reachable from `ip` and nobody else.
-fn fence_open(ip: Ipv4Addr, port: u16) -> Result<()> {
-    fence_close_port(port)?;
-    nft(
-        &[
-            "add",
-            "element",
-            "inet",
-            "abe",
-            "allowed",
-            &format!("{{ {ip} . {port} }}"),
-        ],
-        None,
-    )?;
-    info!("fence: opened {port} to {ip}");
+/// One `nft -f` transaction for `port`: it is in `ports`, every element
+/// of `allowed` for it in `old` is deleted and, with `new`, exactly that
+/// one is added. All of it or none of it applies, so the set never holds
+/// two clients for one port and never passes through an open state.
+fn fence_port_script(port: u16, old: &[Ipv4Addr], new: Option<Ipv4Addr>) -> String {
+    let mut s = format!("add element inet abe ports {{ {port} }}\n");
+    for ip in old {
+        s += &format!("delete element inet abe allowed {{ {ip} . {port} }}\n");
+    }
+    if let Some(ip) = new {
+        s += &format!("add element inet abe allowed {{ {ip} . {port} }}\n");
+    }
+    s
+}
+
+/// Under OPS: `port` admits exactly `new` (None: nobody). One transaction
+/// replaces whatever was there, then the set is read back: anything but
+/// exactly `new` on the port (someone else's `nft add element` in
+/// between) closes it to everyone and is an error. No table at all is a
+/// warning when closing (GET /reexport rebuilds it), an error when
+/// opening.
+fn fence_set_port(port: u16, new: Option<Ipv4Addr>) -> Result<()> {
+    let old = match fence_list() {
+        Ok(m) => m.get(&port).cloned().unwrap_or_default(),
+        Err(e) if new.is_none() && e.to_string().contains("No such file or directory") => {
+            warn!("fence: no table inet abe while closing {port} (GET /reexport rebuilds it)");
+            return Ok(());
+        }
+        Err(e) => return Err(e),
+    };
+    for ip in old.iter().filter(|ip| Some(**ip) != new) {
+        info!("closing {port} to {ip}");
+    }
+    nft(&["-f", "-"], Some(&fence_port_script(port, &old, new)))?;
+    let now = fence_list()?.get(&port).cloned().unwrap_or_default();
+    if now != new.into_iter().collect::<Vec<_>>() {
+        error!("fence: {port} admits {now:?} after setting it to {new:?}; closing it");
+        nft(&["-f", "-"], Some(&fence_port_script(port, &now, None)))?;
+        return Err(Error::other(format!(
+            "fence: {port} admitted {now:?} instead of {new:?}; closed"
+        )));
+    }
     Ok(())
 }
 
-/// `port` is in the `ports` set (rejecting everyone not in `allowed`).
-/// Adding an element that is already there is not an error.
-fn fence_mark_exported(port: u16) -> Result<()> {
-    nft(
-        &[
-            "add",
-            "element",
-            "inet",
-            "abe",
-            "ports",
-            &format!("{{ {port} }}"),
-        ],
-        None,
-    )
-    .map(drop)
+/// Under OPS: `port` is reachable from `ip` and nobody else.
+fn fence_open(ip: Ipv4Addr, port: u16) -> Result<()> {
+    fence_set_port(port, Some(ip))?;
+    info!("fence: opened {port} to {ip}");
+    Ok(())
 }
 
 /// Under OPS: `port` is no longer exported; drop it from both sets.
@@ -413,49 +441,28 @@ fn fence_forget_port(port: u16) -> Result<()> {
 }
 
 /// Under OPS: `port` rejects everyone — it is in `ports` and every
-/// `allowed` element for it is dropped. A port that was not open is not
-/// an error; no table at all is a warning (GET /reexport rebuilds it).
+/// `allowed` element for it is dropped, in one transaction.
 fn fence_close_port(port: u16) -> Result<()> {
-    let open = match nft(&["-j", "list", "set", "inet", "abe", "allowed"], None) {
-        Ok(json) => parse_nft_set_json(&json)?,
-        Err(e) if e.to_string().contains("No such file or directory") => {
-            warn!("fence: no table inet abe while closing {port} (GET /reexport rebuilds it)");
-            return Ok(());
-        }
-        Err(e) => return Err(e),
-    };
-    fence_mark_exported(port)?;
-    for (p, ip) in open {
-        if p != port {
-            continue;
-        }
-        info!("closing {port} (was open to {ip})");
-        nft(
-            &[
-                "delete",
-                "element",
-                "inet",
-                "abe",
-                "allowed",
-                &format!("{{ {ip} . {port} }}"),
-            ],
-            None,
-        )?;
-    }
-    Ok(())
+    fence_set_port(port, None)
 }
 
-/// What the fence allows right now: port -> client.
-fn fence_list() -> Result<BTreeMap<u16, Ipv4Addr>> {
+/// What the fence allows right now: port -> every client admitted on it
+/// (abe keeps it to one; more is a fault `fence_set_port` repairs).
+fn fence_list() -> Result<BTreeMap<u16, Vec<Ipv4Addr>>> {
     let json = nft(&["-j", "list", "set", "inet", "abe", "allowed"], None)?;
-    parse_nft_set_json(&json)
+    let mut m: BTreeMap<u16, Vec<Ipv4Addr>> = BTreeMap::new();
+    for (ip, port) in parse_nft_set_json(&json)? {
+        m.entry(port).or_default().push(ip);
+    }
+    Ok(m)
 }
 
-/// The `(ip, port)` elements in `nft -j list set inet abe allowed`.
-fn parse_nft_set_json(json: &str) -> Result<BTreeMap<u16, Ipv4Addr>> {
+/// The `(ip, port)` elements in `nft -j list set inet abe allowed`, all
+/// of them: two clients on one port are both reported.
+fn parse_nft_set_json(json: &str) -> Result<Vec<(Ipv4Addr, u16)>> {
     let v: serde_json::Value = serde_json::from_str(json)
         .map_err(|e| Error::new(ErrorKind::InvalidData, format!("nft -j: {e}")))?;
-    let mut map = BTreeMap::new();
+    let mut out = Vec::new();
     let Some(objs) = v.get("nftables").and_then(|n| n.as_array()) else {
         return Err(Error::new(
             ErrorKind::InvalidData,
@@ -479,11 +486,11 @@ fn parse_nft_set_json(json: &str) -> Result<BTreeMap<u16, Ipv4Addr>> {
                 .and_then(|x| x.as_u64())
                 .and_then(|x| u16::try_from(x).ok());
             if let (Some(ip), Some(port)) = (ip, port) {
-                map.insert(port, ip);
+                out.push((ip, port));
             }
         }
     }
-    Ok(map)
+    Ok(out)
 }
 
 /// The distinct remote addresses with an established TCP connection to
@@ -824,6 +831,10 @@ struct Volume {
     name: Option<String>,
     /// while exported: the address the fence opens its port to
     client: Option<String>,
+    /// the claim epoch (0: never claimed); see POST /claim/<id>
+    epoch: u64,
+    /// who holds the claim, if anyone claimed it
+    holder: Option<String>,
 }
 
 /// More snapshot layers than this under one volume earns a warning.
@@ -1357,6 +1368,21 @@ fn fence_rebuild() -> Result<FenceSync> {
             warn!("could not record port {port} on {id}: {e}");
         }
     }
+    // Who may connect is settled; now make sure nobody else still is,
+    // and that nvmet admits only the claimed host NQN.
+    for (id, port, client) in &sync.already {
+        let Some(lv) = lvs.iter().find(|l| &l.name == id) else {
+            continue;
+        };
+        if let Some(nqn) = tag_value(&lv.tags, claim::TAG_HOSTNQN) {
+            if let Err(e) = claim::set_allowed_hosts(Path::new(&nvmet_path()), id, Some(nqn)) {
+                warn!("{id}: cannot restrict hosts to {nqn}: {e}");
+            }
+        }
+        if let Some(ip) = client {
+            cut_leftovers(lv, *port, *ip);
+        }
+    }
     Ok(sync)
 }
 
@@ -1503,6 +1529,15 @@ fn reexport_one(
     };
     if client.is_none() {
         set_port_tag(id, &lv.tags, want)?;
+    }
+    if let Some(nqn) = tag_value(&lv.tags, claim::TAG_HOSTNQN) {
+        if let Err(e) = claim::set_allowed_hosts(Path::new(&nvmet_path()), id, Some(nqn)) {
+            warn!("re-export of {id}: cannot restrict hosts to {nqn}: {e}; unexporting");
+            if let Err(e2) = remove_export(id) {
+                warn!("cleanup of {id} failed too: {e2}");
+            }
+            return Err(e);
+        }
     }
     Ok((want, old.is_some_and(|o| o != want), client))
 }
@@ -1684,6 +1719,335 @@ fn refence(lv: &Lv, port: u16) -> Result<Option<Ipv4Addr>> {
         warn!("could not record {client} on {id}: {e}");
     }
     Ok(Some(client))
+}
+
+// ---- claims and handover (see claim.rs) ---------------------------------
+
+/// `ABE_FENCE_REQUIRE_CLAIM=1`: a fence may move to another address only
+/// through `POST /claim/<id>`; `GET /id` (and named/base retries) from an
+/// address other than the volume's client is a 409. Off by default, for
+/// xdebbied versions that do not claim.
+fn require_claim() -> bool {
+    matches!(
+        var("ABE_FENCE_REQUIRE_CLAIM")
+            .ok()
+            .as_deref()
+            .map(str::trim),
+        Some("1" | "on" | "true" | "yes")
+    )
+}
+
+/// `ABE_FENCE_CUT_SECS` (default 10): how long a handover waits for the
+/// old holder's nvmet connections to be gone before it gives up (with
+/// the port closed to everyone).
+fn cut_wait() -> std::time::Duration {
+    std::time::Duration::from_secs(
+        var("ABE_FENCE_CUT_SECS")
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(10),
+    )
+}
+
+/// The real handover steps for one exported volume.
+struct NvmetSteps<'a> {
+    id: &'a str,
+    tags: &'a [String],
+    port: u16,
+    /// the claim is on disk: a later failure leaves it standing
+    persisted: bool,
+}
+
+impl claim::Steps for NvmetSteps<'_> {
+    fn persist(&mut self, c: &claim::Claim) -> Result<()> {
+        let (mut del, mut add) = c.retag(self.tags);
+        let pt = format!("{TAG_PORT}={}", self.port);
+        if !self.tags.contains(&pt) {
+            del.extend(
+                self.tags
+                    .iter()
+                    .filter(|t| t.starts_with("abe_port="))
+                    .cloned(),
+            );
+            add.push(pt);
+        }
+        retag(self.id, &del, &add)?;
+        self.persisted = true;
+        Ok(())
+    }
+    fn close(&mut self) -> Result<()> {
+        fence_set_port(self.port, None)
+    }
+    fn cut(&mut self, hostnqn: Option<&str>) -> Result<()> {
+        claim::cut(
+            Path::new(&nvmet_path()),
+            self.id,
+            self.port,
+            hostnqn,
+            cut_wait(),
+            claim::proc_socks,
+        )
+    }
+    fn admit(&mut self, ip: Ipv4Addr) -> Result<()> {
+        fence_set_port(self.port, Some(ip))?;
+        info!("fence: {} on {} admits {ip} only", self.id, self.port);
+        Ok(())
+    }
+}
+
+/// What the fence and the kernel say about `port` right now: who is
+/// admitted, who is connected.
+fn live_port(port: u16) -> Result<(Vec<Ipv4Addr>, Vec<Ipv4Addr>)> {
+    let admitted = fence_list()?.get(&port).cloned().unwrap_or_default();
+    let peers = established_peers(port).into_iter().collect();
+    Ok((admitted, peers))
+}
+
+/// Under OPS: hand exported `id` (on `port`) from `old` to `new`,
+/// cutting every other connection first when anything changes hands.
+/// Errors after the claim is persisted are 503s that say the port is
+/// closed and the claim stands.
+fn hand_over(
+    id: &str,
+    tags: &[String],
+    port: u16,
+    old: &claim::Claim,
+    new: &claim::Claim,
+) -> Res<()> {
+    let (admitted, peers) = live_port(port).map_err(Fail::ctx("fence"))?;
+    let live = claim::Live {
+        admitted: &admitted,
+        peers: &peers,
+    };
+    let cut = claim::needs_cut(old, new, &live);
+    if cut {
+        warn!(
+            "handover of {} on {port}: epoch {} -> {}, holder {:?} -> {:?}, admitted {admitted:?}, connected {peers:?}; cutting every connection before admitting {:?}",
+            id, old.epoch, new.epoch, old.holder, new.holder, new.client
+        );
+    }
+    let mut steps = NvmetSteps {
+        id,
+        tags,
+        port,
+        persisted: false,
+    };
+    claim::handover(&mut steps, new, cut).map_err(|e| {
+        if steps.persisted {
+            Fail::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!(
+                    "{}: claimed (epoch {}) but not admitted: {e}; port {port} is closed to everyone; retry with expect_epoch {}",
+                    id, new.epoch, new.epoch
+                ),
+            )
+        } else {
+            Fail::ctx("record claim")(e)
+        }
+    })?;
+    if cut {
+        info!(
+            "handover of {id} on {port} done: epoch {}, {:?} at {:?} is the only one admitted",
+            new.epoch, new.holder, new.client
+        );
+    }
+    Ok(())
+}
+
+/// Reply of `POST /claim/<id>`: the export, as `GET /id` gives it, and
+/// the claim.
+#[derive(Serialize)]
+struct ClaimReply {
+    #[serde(flatten)]
+    export: Message,
+    epoch: u64,
+    holder: Option<String>,
+    vm: Option<String>,
+    since: Option<String>,
+    hostnqn: Option<String>,
+}
+
+/// A claim's outcome: won, or lost to the claim shown.
+enum ClaimOutcome {
+    Won(Box<ClaimReply>),
+    Lost(Box<claim::Claim>),
+}
+
+/// Under OPS: the whole of `POST /claim/<id>`.
+fn claim_locked(id: &str, req: &claim::ClaimRequest, client: Ipv4Addr) -> Res<ClaimOutcome> {
+    if !valid_tag_value(&req.holder) {
+        return Err(Fail::bad_request(format!(
+            "bad holder {:?}: use [A-Za-z0-9._+:-]{{1,128}}",
+            req.holder
+        )));
+    }
+    if let Some(vm) = req.vm.as_deref().filter(|v| !valid_tag_value(v)) {
+        return Err(Fail::bad_request(format!(
+            "bad vm {vm:?}: use [A-Za-z0-9._+:-]{{1,128}}"
+        )));
+    }
+    if let Some(n) = req.hostnqn.as_deref().filter(|n| !claim::valid_hostnqn(n)) {
+        return Err(Fail::bad_request(format!(
+            "bad hostnqn {n:?}: nqn.… of [A-Za-z0-9._:-], at most 223 bytes"
+        )));
+    }
+    let lvs = list_lvs().map_err(Fail::ctx("lvs"))?;
+    let lv = lvs
+        .iter()
+        .find(|l| l.name == id)
+        .ok_or_else(|| Fail::not_found(id))?;
+    if has_tag(&lv.tags, TAG_SEALED) {
+        return Err(Fail::conflict(format!("{id} is a sealed base; clone it")));
+    }
+    let cur = claim::Claim::from_tags(&lv.tags);
+    let new = match claim::decide(&cur, req, client, &now_rfc3339()) {
+        Ok(n) => n,
+        Err(c) => {
+            info!(
+                "claim of {id} by {} at epoch {} refused: epoch {} held by {:?} ({:?}) since {:?}",
+                req.holder, req.expect_epoch, c.epoch, c.holder, c.client, c.since
+            );
+            return Ok(ClaimOutcome::Lost(c));
+        }
+    };
+    let svc = match existing_export(id) {
+        Some(svc) => {
+            let port = svc.parse::<u16>().map_err(|e| {
+                Fail::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("{id}: trsvcid {svc:?}: {e}"),
+                )
+            })?;
+            hand_over(id, &lv.tags, port, &cur, &new)?;
+            svc
+        }
+        None => {
+            // Not exported (yet): nobody can be connected. Record first,
+            // then export closed, restrict hosts, admit.
+            let port = pick_port()?;
+            let mut steps = NvmetSteps {
+                id,
+                tags: &lv.tags,
+                port,
+                persisted: false,
+            };
+            claim::Steps::persist(&mut steps, &new).map_err(Fail::ctx("record claim"))?;
+            export(id, port).map_err(Fail::ctx("export"))?;
+            let admitted =
+                claim::set_allowed_hosts(Path::new(&nvmet_path()), id, new.hostnqn.as_deref())
+                    .and_then(|_| fence_open(client, port));
+            if let Err(e) = admitted {
+                if let Err(e2) = remove_export(id) {
+                    warn!("cleanup of {id} failed too: {e2}");
+                }
+                return Err(Fail::ctx("fence")(e));
+            }
+            port.to_string()
+        }
+    };
+    info!(
+        "claim of {id}: epoch {} to {} (vm {:?}) at {client}",
+        new.epoch, req.holder, new.vm
+    );
+    let mut m = Message::exported(id, &svc);
+    m.client = Some(client.to_string());
+    Ok(ClaimOutcome::Won(Box::new(ClaimReply {
+        export: m,
+        epoch: new.epoch,
+        holder: new.holder,
+        vm: new.vm,
+        since: new.since,
+        hostnqn: new.hostnqn,
+    })))
+}
+
+/// The 409 body of a lost claim: why, and the claim as it stands.
+#[derive(Serialize)]
+struct ClaimConflict {
+    error: String,
+    #[serde(flatten)]
+    claim: claim::Claim,
+}
+
+/// POST /claim/<id> `{"holder", "vm", "expect_epoch", "hostnqn"}`: take
+/// the volume if `expect_epoch` is its epoch now. 200 with the export
+/// and the new claim; 409 with the current claim otherwise.
+async fn claim_post(
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    EP(id): EP<String>,
+    Json(req): Json<claim::ClaimRequest>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let client = match client_ip(peer) {
+        Ok(c) => c,
+        Err(f) => return f.into_api().into_response(),
+    };
+    info!(
+        "claim of {id} by {} (vm {:?}) at {client}, expecting epoch {}",
+        req.holder, req.vm, req.expect_epoch
+    );
+    let i = id.clone();
+    match run_blocking(move || with_ops(|| claim_locked(&i, &req, client))).await {
+        Ok(ClaimOutcome::Won(r)) => Json(*r).into_response(),
+        Ok(ClaimOutcome::Lost(c)) => (
+            StatusCode::CONFLICT,
+            Json(ClaimConflict {
+                error: format!("{id} is at epoch {}, held by {:?}", c.epoch, c.holder),
+                claim: *c,
+            }),
+        )
+            .into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
+/// GET /claim/<id>: the claim as it stands (epoch 0, no holder: never
+/// claimed).
+async fn claim_get(EP(id): EP<String>) -> std::result::Result<Json<claim::Claim>, ApiError> {
+    run_blocking(move || {
+        let lvs = list_lvs().map_err(Fail::ctx("lvs"))?;
+        let lv = lvs
+            .iter()
+            .find(|l| l.name == id)
+            .ok_or_else(|| Fail::not_found(&id))?;
+        Ok(claim::Claim::from_tags(&lv.tags))
+    })
+    .await
+    .map(Json)
+}
+
+/// Under OPS, at a re-export pass: `port` is admitted to `client`, but
+/// someone else still has a connection to it (a session from before a
+/// move, from before this abe, or from before a restart in the middle of
+/// a handover). Close, cut, admit again.
+fn cut_leftovers(lv: &Lv, port: u16, client: Ipv4Addr) {
+    let id = &lv.name;
+    let foreign: Vec<Ipv4Addr> = established_peers(port)
+        .into_iter()
+        .filter(|p| *p != client)
+        .collect();
+    if foreign.is_empty() {
+        return;
+    }
+    warn!("{id} on {port} is fenced to {client} but {foreign:?} still connected; cutting");
+    let hostnqn = tag_value(&lv.tags, claim::TAG_HOSTNQN);
+    let r = fence_set_port(port, None)
+        .and_then(|_| {
+            claim::cut(
+                Path::new(&nvmet_path()),
+                id,
+                port,
+                hostnqn,
+                cut_wait(),
+                claim::proc_socks,
+            )
+        })
+        .and_then(|_| fence_set_port(port, Some(client)));
+    if let Err(e) = r {
+        error!(
+            "cutting leftovers on {id} ({port}): {e}; port closed until the next GET /id or claim"
+        );
+    }
 }
 
 /// The abe volume carrying exactly this tag, if any.
@@ -2030,7 +2394,9 @@ async fn version() -> Json<Version> {
 }
 
 fn version_info() -> Version {
-    let mut features = vec!["reexport", "ports", "name", "trim", "tls", "fence", "grow"];
+    let mut features = vec![
+        "reexport", "ports", "name", "trim", "tls", "fence", "grow", "claim",
+    ];
     if thin_pool().is_some() {
         // bases are only useful as thin clone origins
         features.extend(["base", "clone"]);
@@ -2198,38 +2564,78 @@ fn rollback_lv(id: &str) {
 }
 
 /// Under OPS: export `id` if it is not already, open its port to
-/// `client` (moving it away from whoever had it), record both, and
-/// return the connect reply (GET /id and named/base retries).
+/// `client` and nobody else, and return the connect reply (GET /id and
+/// named/base retries). Moving the port to a new address is an implicit
+/// claim: the epoch goes up, the holder is forgotten, and the old
+/// client is cut off (`hand_over`) before the new one is admitted. With
+/// `ABE_FENCE_REQUIRE_CLAIM=1` such a move is refused (409).
 fn export_or_existing(id: &str, tags: &[String], client: Ipv4Addr) -> Res<Message> {
     if has_tag(tags, TAG_SEALED) {
         return Err(Fail::conflict(format!("{id} is a sealed base; clone it")));
     }
-    let (m, port) = match existing_export(id) {
+    let cur = claim::Claim::from_tags(tags);
+    let moving = cur.client.as_deref() != Some(client.to_string().as_str());
+    if moving && require_claim() {
+        return Err(Fail::conflict(format!(
+            "{id} is fenced to {} (epoch {}, holder {:?}); ABE_FENCE_REQUIRE_CLAIM is on, so only POST /claim/{id} moves it",
+            cur.client.as_deref().unwrap_or("nobody"),
+            cur.epoch,
+            cur.holder
+        )));
+    }
+    let new = if moving {
+        warn!(
+            "UNCLAIMED FENCE MOVE: {id} goes from {} (epoch {}, holder {:?}) to {client} without a claim; an old xdebbied? Use POST /claim/{id}; ABE_FENCE_REQUIRE_CLAIM=1 refuses this",
+            cur.client.as_deref().unwrap_or("nobody"),
+            cur.epoch,
+            cur.holder
+        );
+        claim::implicit(&cur, client, &now_rfc3339())
+    } else {
+        cur.clone()
+    };
+    let svc = match existing_export(id) {
         Some(svc) => {
-            info!("{id} already exported on port {svc}; fencing it to {client}");
             let port = svc.parse::<u16>().map_err(|e| {
                 Fail::new(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     format!("{id}: trsvcid {svc:?}: {e}"),
                 )
             })?;
-            fence_open(client, port).map_err(Fail::ctx("fence"))?;
-            let mut m = Message::exported(id, &svc);
-            m.client = Some(client.to_string());
-            (m, port)
+            hand_over(id, tags, port, &cur, &new)?;
+            svc
         }
         None => {
             let port = pick_port()?;
-            (
-                export_to(id, port, client).map_err(Fail::ctx("export"))?,
+            let mut steps = NvmetSteps {
+                id,
+                tags,
                 port,
-            )
+                persisted: false,
+            };
+            // recorded before the export, so a crash comes back fenced to
+            // the new client
+            if let Err(e) = claim::Steps::persist(&mut steps, &new) {
+                warn!("could not record port {port} and client {client} on {id}: {e}");
+            }
+            export_to(id, port, client).map_err(Fail::ctx("export"))?;
+            if let Some(nqn) = new.hostnqn.as_deref() {
+                if let Err(e) = claim::set_allowed_hosts(Path::new(&nvmet_path()), id, Some(nqn)) {
+                    warn!("{id}: cannot restrict hosts to {nqn}: {e}; unexporting");
+                    if let Err(e2) = remove_export(id) {
+                        warn!("cleanup of {id} failed too: {e2}");
+                    }
+                    return Err(Fail::ctx("allowed_hosts")(e));
+                }
+            }
+            port.to_string()
         }
     };
-    // The export is up; the tags only matter for the next restart.
-    if let Err(e) = record_export(id, tags, port, Some(client)) {
-        warn!("could not record port {port} and client {client} on {id}: {e}");
+    if !moving {
+        info!("{id} on {svc} stays fenced to {client}");
     }
+    let mut m = Message::exported(id, &svc);
+    m.client = Some(client.to_string());
     Ok(m)
 }
 
@@ -2867,7 +3273,7 @@ fn list_volumes() -> Result<Vec<Volume>> {
         let port = existing_export(&l.name);
         let client = match (&fence, port.as_deref().and_then(|p| p.parse::<u16>().ok())) {
             (_, None) => None,
-            (Some(f), Some(p)) => f.get(&p).map(|ip| ip.to_string()),
+            (Some(f), Some(p)) => f.get(&p).and_then(|v| v.first()).map(|ip| ip.to_string()),
             (None, Some(_)) => tag_value(&l.tags, TAG_CLIENT).map(str::to_string),
         };
         vols.push(Volume {
@@ -2889,6 +3295,8 @@ fn list_volumes() -> Result<Vec<Volume>> {
             sealed: has_tag(&l.tags, TAG_SEALED),
             name: tag_value(&l.tags, TAG_NAME).map(str::to_string),
             client,
+            epoch: claim::Claim::from_tags(&l.tags).epoch,
+            holder: tag_value(&l.tags, claim::TAG_HOLDER).map(str::to_string),
         });
     }
     Ok(vols)
@@ -2959,6 +3367,13 @@ fn remove_export(id: &str) -> Result<Option<String>> {
     }
     let subsys = PathBuf::from(format!("{root}/subsystems/{id}"));
     if subsys.exists() {
+        // a subsystem with links in allowed_hosts cannot be removed
+        if let Ok(links) = fs::read_dir(subsys.join("allowed_hosts")) {
+            for l in links.flatten() {
+                info!("unlinking {}", l.path().display());
+                fs::remove_file(l.path())?;
+            }
+        }
         if let Ok(nss) = fs::read_dir(subsys.join("namespaces")) {
             for ns in nss.flatten() {
                 let _ = write(ns.path().join("enable"), "0");
@@ -3339,6 +3754,7 @@ async fn main() {
         .route("/grow/:id", get(grow))
         .route("/qos", get(qos_all))
         .route("/qos/:id", get(qos_one))
+        .route("/claim/:id", get(claim_get).post(claim_post))
         .route("/version", get(version));
 
     info!(
@@ -3351,6 +3767,11 @@ async fn main() {
         nft_bin().display(),
         tls_enabled()
     );
+    if require_claim() {
+        info!("ABE_FENCE_REQUIRE_CLAIM is on: only POST /claim/<id> moves a fence");
+    } else {
+        warn!("ABE_FENCE_REQUIRE_CLAIM is off: GET /id from another address still moves a fence (implicit claim, logged as UNCLAIMED FENCE MOVE)");
+    }
     serve(app, listen).await;
 }
 
@@ -4096,6 +4517,7 @@ table inet abe {
     chain input {
         type filter hook input priority filter - 10; policy accept;
         ip saddr . tcp dport @allowed  accept
+        tcp dport @ports  ct direction original  reject with tcp reset
         tcp dport @ports  tcp flags & (syn | ack) == syn  reject with tcp reset
         meta nfproto ipv6  tcp dport @ports  tcp flags & (syn | ack) == syn  reject with tcp reset
     }
@@ -4211,12 +4633,11 @@ table inet abe {
         assert!(ok, "{out}");
         let set = parse_nft_set_json(&out).unwrap();
         assert_eq!(
-            set.get(&44001).map(|ip| ip.to_string()).as_deref(),
-            Some("10.22.0.1")
-        );
-        assert_eq!(
-            set.get(&44002).map(|ip| ip.to_string()).as_deref(),
-            Some("10.23.0.2")
+            set,
+            [
+                ("10.22.0.1".parse().unwrap(), 44001),
+                ("10.23.0.2".parse().unwrap(), 44002)
+            ]
         );
         let (ok, out) = one(
             &[&format!(
@@ -4233,12 +4654,217 @@ table inet abe {
     }
 
     #[test]
+    fn fence_handover_scripts_golden() {
+        let a: Ipv4Addr = "10.22.1.1".parse().unwrap();
+        let b: Ipv4Addr = "10.22.2.1".parse().unwrap();
+        // close: the old holder out, nobody in
+        assert_eq!(
+            fence_port_script(23004, &[a], None),
+            "add element inet abe ports { 23004 }\n\
+             delete element inet abe allowed { 10.22.1.1 . 23004 }\n"
+        );
+        // admit: whatever is there out, exactly the new holder in, one transaction
+        assert_eq!(
+            fence_port_script(23004, &[], Some(b)),
+            "add element inet abe ports { 23004 }\n\
+             add element inet abe allowed { 10.22.2.1 . 23004 }\n"
+        );
+        assert_eq!(
+            fence_port_script(23004, &[a], Some(b)),
+            "add element inet abe ports { 23004 }\n\
+             delete element inet abe allowed { 10.22.1.1 . 23004 }\n\
+             add element inet abe allowed { 10.22.2.1 . 23004 }\n"
+        );
+    }
+
+    /// The nft binary for tests that load the fence for real.
+    fn test_nft() -> Option<&'static str> {
+        ["/usr/sbin/nft", "/sbin/nft", "/usr/bin/nft"]
+            .into_iter()
+            .find(|p| Path::new(p).is_file())
+    }
+
+    /// The fence in a user + network namespace with real sockets: an
+    /// established connection from the old holder's address is reset on
+    /// its next packet after the handover, and nothing it sends after
+    /// the handover reaches the server; the new holder gets in, the old
+    /// one cannot reconnect, and a local initiator whose source port is
+    /// an exported port still works. nvmet's own teardown needs a real
+    /// target: tests/fence-handover.sh.
+    #[test]
+    fn fence_handover_resets_the_old_connection_in_a_namespace() {
+        const NAME: &str = "tests::fence_handover_resets_the_old_connection_in_a_namespace";
+        if var("ABE_TEST_IN_NETNS").is_err() {
+            let ok = test_nft().is_some()
+                && Path::new("/usr/sbin/ip").is_file() | Path::new("/usr/bin/ip").is_file()
+                && Command::new("unshare")
+                    .args(["-r", "-n", "true"])
+                    .output()
+                    .is_ok_and(|o| o.status.success());
+            if !ok {
+                eprintln!("skipped: needs nft, ip and unshare -r -n");
+                return;
+            }
+            let o = Command::new("unshare")
+                .args(["-r", "-n"])
+                .arg(std::env::current_exe().unwrap())
+                .args([NAME, "--exact", "--nocapture", "--test-threads=1"])
+                .env("ABE_TEST_IN_NETNS", "1")
+                .output()
+                .unwrap();
+            let out = String::from_utf8_lossy(&o.stdout).into_owned()
+                + &String::from_utf8_lossy(&o.stderr);
+            assert!(o.status.success() && out.contains("1 passed"), "{out}");
+            return;
+        }
+        use std::io::Read;
+        use std::time::Duration;
+        let nft = test_nft().unwrap();
+        let run = |args: &[&str], stdin: Option<&str>| {
+            let mut c = Command::new(args[0])
+                .args(&args[1..])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            if let Some(t) = stdin {
+                c.stdin.take().unwrap().write_all(t.as_bytes()).unwrap();
+            }
+            drop(c.stdin.take());
+            let o = c.wait_with_output().unwrap();
+            assert!(
+                o.status.success(),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&o.stderr)
+            );
+            String::from_utf8_lossy(&o.stdout).into_owned()
+        };
+        let ipbin = if Path::new("/usr/sbin/ip").is_file() {
+            "/usr/sbin/ip"
+        } else {
+            "/usr/bin/ip"
+        };
+        run(&[ipbin, "link", "set", "lo", "up"], None);
+        let (srv, old, new): (Ipv4Addr, Ipv4Addr, Ipv4Addr) = (
+            "127.0.0.1".parse().unwrap(),
+            "127.0.0.2".parse().unwrap(),
+            "127.0.0.3".parse().unwrap(),
+        );
+        run(
+            &[nft, "-f", "-"],
+            Some(&fence_script(&[23000, 23001], &[(old, 23000)])),
+        );
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let connect = |from: Ipv4Addr, from_port: u16, to: SocketAddr| {
+            rt.block_on(async {
+                let s = tokio::net::TcpSocket::new_v4().unwrap();
+                s.bind(SocketAddr::new(from.into(), from_port)).unwrap();
+                tokio::time::timeout(Duration::from_secs(3), s.connect(to))
+                    .await
+                    .map_err(|_| Error::new(ErrorKind::TimedOut, "connect timed out"))
+                    .and_then(|r| r)
+                    .and_then(|t| t.into_std())
+                    .inspect(|t| t.set_nonblocking(false).unwrap())
+            })
+        };
+        let at = SocketAddr::new(srv.into(), 23000);
+        let l = std::net::TcpListener::bind(at).unwrap();
+        let mut c_old = connect(old, 0, at).expect("old holder connects while admitted");
+        let (mut s_old, _) = l.accept().unwrap();
+        s_old
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        c_old.write_all(b"before").unwrap();
+        let mut buf = [0u8; 64];
+        let n = s_old.read(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"before");
+
+        // the handover's two fence transactions: close, then admit
+        run(
+            &[nft, "-f", "-"],
+            Some(&fence_port_script(23000, &[old], None)),
+        );
+        run(
+            &[nft, "-f", "-"],
+            Some(&fence_port_script(23000, &[], Some(new))),
+        );
+
+        // the old connection is reset on its next packet
+        let mut reset = false;
+        for _ in 0..10 {
+            if c_old.write_all(b"after").is_err() {
+                reset = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(
+            reset,
+            "the old holder's established connection was not reset"
+        );
+        // and nothing it sent after the handover reached the server
+        match s_old.read(&mut buf) {
+            Ok(0) => {}
+            Ok(n) => panic!(
+                "server got {:?} from the old holder after the handover",
+                &buf[..n]
+            ),
+            Err(e) => assert!(
+                matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut),
+                "{e}"
+            ),
+        }
+        // the new holder gets in; the old one cannot come back
+        let _c_new = connect(new, 0, at).expect("new holder connects");
+        assert!(connect(old, 0, at).is_err(), "the old holder reconnected");
+        // exactly one client on the port
+        let set = parse_nft_set_json(&run(
+            &[nft, "-j", "list", "set", "inet", "abe", "allowed"],
+            None,
+        ))
+        .unwrap();
+        assert_eq!(set, [(new, 23000)]);
+        // a local initiator on an exported source port (reply direction) still works
+        let other = SocketAddr::new(srv.into(), 5000);
+        let l2 = std::net::TcpListener::bind(other).unwrap();
+        let mut c = connect(srv, 23001, other).expect("local initiator on an exported source port");
+        let (mut s2, _) = l2.accept().unwrap();
+        s2.write_all(b"hi").unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let n = c.read(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"hi");
+    }
+
+    #[test]
     fn parses_nft_set_json() {
         let json = r#"{"nftables":[{"metainfo":{"version":"1.1.7","release_name":"Commodore Bullmoose #8","json_schema_version":1}},{"set":{"family":"inet","name":"allowed","table":"abe","type":["ipv4_addr","inet_service"],"handle":2,"comment":"client ip . nvmet port opened by abe","elem":[{"concat":["10.22.0.1",44001]},{"concat":["10.23.0.2",44002]}]}}]}"#;
         let m = parse_nft_set_json(json).unwrap();
-        assert_eq!(m.len(), 2);
-        assert_eq!(m[&44001], "10.22.0.1".parse::<Ipv4Addr>().unwrap());
-        assert_eq!(m[&44002], "10.23.0.2".parse::<Ipv4Addr>().unwrap());
+        assert_eq!(
+            m,
+            [
+                ("10.22.0.1".parse().unwrap(), 44001),
+                ("10.23.0.2".parse().unwrap(), 44002)
+            ]
+        );
+        // The set's type (ipv4_addr . inet_service) lets two clients share
+        // a port. Both must be seen, so closing the port removes both
+        // (0.9 kept the last one per port and missed the other).
+        let two = r#"{"nftables":[{"set":{"name":"allowed","elem":[{"concat":["10.22.1.1",23000]},{"concat":["10.22.2.1",23000]}]}}]}"#;
+        assert_eq!(parse_nft_set_json(two).unwrap().len(), 2);
+        assert_eq!(
+            fence_port_script(
+                23000,
+                &["10.22.1.1".parse().unwrap(), "10.22.2.1".parse().unwrap()],
+                None
+            ),
+            "add element inet abe ports { 23000 }\n\
+             delete element inet abe allowed { 10.22.1.1 . 23000 }\n\
+             delete element inet abe allowed { 10.22.2.1 . 23000 }\n"
+        );
         // an empty set has no elem key at all
         let empty = r#"{"nftables":[{"metainfo":{}},{"set":{"family":"inet","name":"allowed","table":"abe","type":["ipv4_addr","inet_service"]}}]}"#;
         assert!(parse_nft_set_json(empty).unwrap().is_empty());
