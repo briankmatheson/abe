@@ -17,6 +17,19 @@
   `ABE_LISTEN=10.222.222.0:2,ADDRESS:2`, or `ADDRESS:443` to keep the old
   port) before upgrading, or its remote clients lose it.
 
+### Added
+- Knocks: an address that keeps trying a port fenced to someone else is
+  logged at ERROR, with the volume, the address the fence admits and the
+  holder (on 2026-11-28 a box kept ~37 controllers reconnecting to fenced
+  ports every 10 s for hours, and abe said nothing). The fence counts each
+  SYN to an exported port from an address not admitted there in a dynamic
+  nft set, `knocks`, with a counter per element; every `ABE_KNOCK_SECS`
+  (60; 0 off) abe reads it and logs an address with at least
+  `ABE_KNOCK_MIN` (3) attempts since the last read, at most once per
+  `ABE_KNOCK_QUIET_SECS` (600) for each address and port. The rule has no
+  verdict; the resets after it are unchanged. Tested with real nft and
+  sockets in a network namespace.
+
 ## 0.10.0
 
 Claims fence a volume to one holder (xdebbie #64), and the QoS guarantee

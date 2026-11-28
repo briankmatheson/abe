@@ -23,6 +23,7 @@ use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
 mod claim;
+mod knock;
 mod qos;
 //use env_inventory;
 
@@ -397,9 +398,19 @@ fn fence_script(ports: &[u16], elements: &[(Ipv4Addr, u16)]) -> String {
         "        comment \"client ip . nvmet port opened by abe\"".to_string(),
         elems,
         "    }".to_string(),
+        "    set knocks {".to_string(),
+        "        type ipv4_addr . inet_service".to_string(),
+        "        size 4096".to_string(),
+        "        flags dynamic,timeout".to_string(),
+        "        timeout 10m".to_string(),
+        "        counter".to_string(),
+        "        comment \"who tried a port fenced to someone else (abe logs them)\"".to_string(),
+        "    }".to_string(),
         "    chain input {".to_string(),
         "        type filter hook input priority filter - 10; policy accept;".to_string(),
         "        ip saddr . tcp dport @allowed  accept".to_string(),
+        "        meta nfproto ipv4  tcp dport @ports  tcp flags & (syn | ack) == syn  update @knocks { ip saddr . tcp dport }"
+            .to_string(),
         "        tcp dport @ports  ct direction original  reject with tcp reset".to_string(),
         "        tcp dport @ports  tcp flags & (syn | ack) == syn  reject with tcp reset".to_string(),
         "        meta nfproto ipv6  tcp dport @ports  tcp flags & (syn | ack) == syn  reject with tcp reset"
@@ -411,6 +422,120 @@ fn fence_script(ports: &[u16], elements: &[(Ipv4Addr, u16)]) -> String {
     .filter(|l| !l.is_empty())
     .map(|l| l + "\n")
     .collect()
+}
+
+/// `ABE_KNOCK_SECS` (default 60; 0 turns it off): how often the fence's
+/// `knocks` counters are read and turned into ERROR lines (src/knock.rs).
+fn knock_secs() -> u64 {
+    var("ABE_KNOCK_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(60)
+}
+
+/// `ABE_KNOCK_MIN` (default 3): connection attempts between two reads that
+/// make an address a knocker (a reconnect loop every 10 s is 6 a minute).
+fn knock_min() -> u64 {
+    var("ABE_KNOCK_MIN")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(3)
+}
+
+/// `ABE_KNOCK_QUIET_SECS` (default 600): the same address and port are
+/// reported at most this often.
+fn knock_quiet() -> u64 {
+    var("ABE_KNOCK_QUIET_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(600)
+}
+
+/// port -> (volume id, the client the fence admits, the claim's holder),
+/// from the LVM tags; asked only when there is a knock to report.
+fn knock_targets() -> BTreeMap<u16, (String, Option<String>, Option<String>)> {
+    let mut m = BTreeMap::new();
+    for lv in list_lvs().unwrap_or_default() {
+        if let Some(port) = tag_value(&lv.tags, TAG_PORT).and_then(|p| p.parse::<u16>().ok()) {
+            let client = tag_value(&lv.tags, "abe_client").map(str::to_string);
+            let holder = tag_value(&lv.tags, claim::TAG_HOLDER).map(str::to_string);
+            m.insert(port, (lv.name.clone(), client, holder));
+        }
+    }
+    m
+}
+
+/// The ERROR line for one knocker.
+fn knock_line(
+    r: &knock::Report,
+    every: u64,
+    quiet: u64,
+    target: Option<&(String, Option<String>, Option<String>)>,
+) -> String {
+    let what = match target {
+        Some((id, client, holder)) => format!(
+            "volume {id}, which the fence admits only from {}{}",
+            client.as_deref().unwrap_or("nobody"),
+            holder
+                .as_deref()
+                .map(|h| format!(" (holder {h})"))
+                .unwrap_or_default()
+        ),
+        None => "a port no export names any more".to_string(),
+    };
+    format!(
+        "fence: {} keeps trying to connect to port {} ({what}): {} attempt(s) in the last {every}s, each reset. \
+         That box should drop its controller (nvme disconnect) or claim the volume (POST /claim/ID). \
+         Not said again for {}s",
+        r.ip, r.port, r.attempts, quiet
+    )
+}
+
+/// Read the `knocks` counters every `ABE_KNOCK_SECS` and log one ERROR per
+/// address that keeps trying a port fenced to someone else (src/knock.rs).
+async fn knock_watch() {
+    let every = knock_secs();
+    if every == 0 {
+        info!("fence: knock reports off (ABE_KNOCK_SECS=0)");
+        return;
+    }
+    let quiet = knock_quiet();
+    let mut r = knock::Reporter::new(knock_min(), std::time::Duration::from_secs(quiet));
+    let mut failing = false;
+    loop {
+        tokio::time::sleep(std::time::Duration::from_secs(every)).await;
+        let got = tokio::task::spawn_blocking(|| {
+            nft(&["-j", "list", "set", "inet", "abe", "knocks"], None)
+                .and_then(|j| knock::parse(&j))
+        })
+        .await
+        .unwrap_or_else(|e| Err(Error::other(e.to_string())));
+        let knocks = match got {
+            Ok(k) => {
+                failing = false;
+                k
+            }
+            Err(e) => {
+                if !failing {
+                    warn!(
+                        "fence: cannot read the knocks set ({e}); GET /reexport rebuilds the table"
+                    );
+                }
+                failing = true;
+                continue;
+            }
+        };
+        let reps = r.tick(&knocks, std::time::Instant::now());
+        if reps.is_empty() {
+            continue;
+        }
+        let targets = tokio::task::spawn_blocking(knock_targets)
+            .await
+            .unwrap_or_default();
+        for rep in &reps {
+            error!("{}", knock_line(rep, every, quiet, targets.get(&rep.port)));
+        }
+    }
 }
 
 /// The table with empty sets.
@@ -3803,6 +3928,10 @@ async fn main() {
     // request can be served, so nobody sees a half-restored target.
     reexport_at_startup().await;
 
+    // Who keeps knocking on a port fenced to someone else: an ERROR line
+    // each, at most every ABE_KNOCK_QUIET_SECS per address and port.
+    tokio::spawn(knock_watch());
+
     // The IOPS arbiter: shares the drive between the exports (off without
     // ABE_IOPS_CAPACITY); initiators read their ceilings from /qos/<id>.
     qos::spawn(nvmet_path(), measure_drive);
@@ -4657,9 +4786,18 @@ table inet abe {
         type ipv4_addr . inet_service
         comment \"client ip . nvmet port opened by abe\"
     }
+    set knocks {
+        type ipv4_addr . inet_service
+        size 4096
+        flags dynamic,timeout
+        timeout 10m
+        counter
+        comment \"who tried a port fenced to someone else (abe logs them)\"
+    }
     chain input {
         type filter hook input priority filter - 10; policy accept;
         ip saddr . tcp dport @allowed  accept
+        meta nfproto ipv4  tcp dport @ports  tcp flags & (syn | ack) == syn  update @knocks { ip saddr . tcp dport }
         tcp dport @ports  ct direction original  reject with tcp reset
         tcp dport @ports  tcp flags & (syn | ack) == syn  reject with tcp reset
         meta nfproto ipv6  tcp dport @ports  tcp flags & (syn | ack) == syn  reject with tcp reset
@@ -4794,6 +4932,92 @@ table inet abe {
         // deleting a port that is not in the set is the error fence_forget_port tolerates
         let (ok, out) = one(&["delete element inet abe ports '{ 23000 }'"], &script);
         assert!(!ok && out.contains("No such file or directory"), "{out}");
+    }
+
+    /// A SYN from an address the port does not admit is reset and counted
+    /// in `knocks`; the admitted address is not counted. Real nft, real
+    /// sockets, in a user + network namespace.
+    #[test]
+    fn fence_counts_knocks_in_a_namespace() {
+        let Some(nft) = test_nft() else {
+            eprintln!("skipped: no nft");
+            return;
+        };
+        let ip = ["/usr/sbin/ip", "/usr/bin/ip"]
+            .into_iter()
+            .find(|p| Path::new(p).is_file());
+        let (Some(ip), Ok(probe)) = (
+            ip,
+            Command::new("unshare").args(["-r", "-n", "true"]).output(),
+        ) else {
+            eprintln!("skipped: no ip or unshare");
+            return;
+        };
+        if !probe.status.success() || !Path::new("/bin/bash").is_file() {
+            eprintln!("skipped: unshare -r -n not permitted here, or no bash");
+            return;
+        }
+        // 44001 admits 10.22.0.1 only; 127.0.0.1 knocks three times
+        let script = fence_script(&[44001], &[("10.22.0.1".parse().unwrap(), 44001)]);
+        let mut c = Command::new("unshare")
+            .args(["-r", "-n", "/bin/bash", "-c"])
+            .arg(format!(
+                "{ip} link set lo up && {nft} -f - && \
+                 for i in 1 2 3; do (exec 3<>/dev/tcp/127.0.0.1/44001) 2>/dev/null && echo CONNECTED; done; \
+                 {nft} -j list set inet abe knocks"
+            ))
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        c.stdin
+            .take()
+            .unwrap()
+            .write_all(script.as_bytes())
+            .unwrap();
+        let o = c.wait_with_output().unwrap();
+        let out = String::from_utf8_lossy(&o.stdout).into_owned();
+        assert!(
+            o.status.success(),
+            "{out}{}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        assert!(
+            !out.contains("CONNECTED"),
+            "the fence let a stranger in: {out}"
+        );
+        let k = knock::parse(&out).unwrap();
+        assert_eq!(
+            k,
+            vec![knock::Knock {
+                ip: "127.0.0.1".parse().unwrap(),
+                port: 44001,
+                packets: 3
+            }],
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn knock_lines_name_the_volume_and_who_it_is_fenced_to() {
+        let r = knock::Report {
+            ip: "192.0.2.5".parse().unwrap(),
+            port: 23005,
+            attempts: 6,
+        };
+        let t = (
+            "v1".to_string(),
+            Some("192.0.2.1".to_string()),
+            Some("box-a".to_string()),
+        );
+        let l = knock_line(&r, 60, 600, Some(&t));
+        assert!(l.starts_with("fence: 192.0.2.5 keeps trying to connect to port 23005 (volume v1, which the fence admits only from 192.0.2.1 (holder box-a)): 6 attempt(s) in the last 60s"), "{l}");
+        assert!(
+            l.contains("nvme disconnect") && l.contains("POST /claim"),
+            "{l}"
+        );
+        assert!(knock_line(&r, 60, 600, None).contains("a port no export names any more"));
     }
 
     #[test]
