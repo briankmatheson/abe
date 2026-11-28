@@ -42,8 +42,8 @@ Or build it: `cargo build --release`.
 
 ```bash
 CURL="curl --cacert ca.pem --cert client.pem --key client-key.pem"
-$CURL https://abe.example/version
-$CURL 'https://abe.example/configure?name=scratch&size=20G'
+$CURL https://abe.example:2/version
+$CURL 'https://abe.example:2/configure?name=scratch&size=20G'
 # the reply says where it is: {"id": ..., "traddr": ..., "port": ..., "nqn": ...}
 sudo nvme connect -t tcp -a <traddr> -s <port> -n <nqn>
 ```

@@ -1,6 +1,7 @@
 # Network
 
-abe listens in two places: the HTTPS API on `ABE_LISTEN` (443), and nvmet
+abe listens in two places: the HTTPS API on `ABE_LISTEN` (port 2; by
+default only on `10.222.222.0`, on the loopback), and nvmet
 on `ABE_TRADDR`, one TCP port per export from 23000-23999. Each export's
 port is open only to the address that asked for it.
 
@@ -12,12 +13,23 @@ port is open only to the address that asked for it.
 
 ## The API listener and TLS
 
-abe serves its API on `ABE_LISTEN`, default `0.0.0.0:443`. On a box with
-more than one network, bind it to the private address only:
+abe serves its API on `ABE_LISTEN`: one `IP:PORT` or a comma-separated
+list, each bound. The default is `10.222.222.0:2`. abe adds
+`10.222.222.0/32` to `lo` itself (`ip addr add 10.222.222.0/32 dev lo`,
+logged as `added 10.222.222.0/32 to lo for the API`) whenever the list
+names that address and the box does not have it yet, so with
+`ABE_LISTEN` unset the API serves only this box. abe never adds any other
+address, and never removes one.
+
+A box that serves other boxes lists its address on their network too,
+private address only, and keeps the local one:
 
 ```
-ABE_LISTEN=10.22.1.1:443
+ABE_LISTEN=10.222.222.0:2,10.22.1.1:2
 ```
+
+A value set in `/etc/default/abe` replaces the default; an empty value
+means the default.
 
 The API is HTTPS with mutual TLS. abe presents `ABE_TLS_CERT` and
 `ABE_TLS_KEY`, and accepts a client only if its certificate chains to
@@ -29,15 +41,18 @@ every volume.
 abe loads the three files before it touches anything on the host. A
 missing or bad file exits 3 with the path in the log, and nothing has
 changed. Change a certificate by replacing the file and restarting abe.
+The certificate must name (as an IP subjectAltName) every address
+clients connect to: `10.222.222.0` too, if clients on the box verify it
+there.
 
 `ABE_TLS=off` serves plain HTTP with no authentication. It is for the
 unprivileged test harness and for experiments; abe logs
 `ABE_TLS=off: the API is served over plain HTTP without authentication`
 at every start. `/version` reports `"tls": false`.
 
-At startup abe prints one `Listening on https://ADDRESS:443` line per
-address. With `0.0.0.0` that is every non-loopback IPv4 address on the
-box.
+At startup abe prints one `Listening on https://ADDRESS:2` line per
+address in the list. For `0.0.0.0` that is every non-loopback IPv4
+address on the box.
 
 ## nvmet: listen and advertise addresses
 
@@ -223,7 +238,7 @@ If something has flushed or mangled the table, rebuild it from the live
 exports:
 
 ```
-curl --cacert ca.pem --cert client.pem --key client-key.pem https://10.22.1.1/reexport
+curl --cacert ca.pem --cert client.pem --key client-key.pem https://10.22.1.1:2/reexport
 ```
 
 ## Firewall rules to open
@@ -232,7 +247,7 @@ abe does not touch any rule outside its own table. Open the API port
 and the port range on the interface initiators use. On an xdebbie box:
 
 ```
-sudo ufw allow in on wg-flock proto tcp from 10.22.0.0/16 to any port 443 comment 'abe api'
+sudo ufw allow in on wg-flock proto tcp from 10.22.0.0/16 to any port 2 comment 'abe api'
 sudo ufw allow in on wg-flock proto tcp from 10.22.0.0/16 to any port 23000:23999 comment 'abe nvme/tcp'
 ```
 
@@ -252,7 +267,8 @@ pass:
    every volume is exported (`re-export: every volume is exported now`).
 
 The API listener is different: if `ABE_LISTEN` names an address that is
-not there yet, binding fails and abe exits 5; systemd starts it again 5 s
+not there yet (other than `10.222.222.0`, which abe adds), binding fails
+and abe exits 5; systemd starts it again 5 s
 later. On xdebbie boxes, make abe wait for the underlay with a drop-in:
 
 ```

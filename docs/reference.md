@@ -27,7 +27,7 @@ as unset for the variables marked *empty = default*.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `ABE_LISTEN` | `0.0.0.0:443` | API address, `IP:PORT`. A value that does not parse exits 2. |
+| `ABE_LISTEN` | `10.222.222.0:2` | API addresses, `IP:PORT[,IP:PORT...]`, each bound. abe adds `10.222.222.0/32` to `lo` when the list names it and it is missing (*empty = default*). A value that does not parse exits 2. |
 | `ABE_TLS` | `on` | Any value but `off` means mutual TLS. `off` serves plain HTTP with no authentication, and abe warns about it at every start. |
 | `ABE_TLS_CERT` | `/etc/abe/cert.pem` | Server certificate, PEM, leaf first (*empty = default*). |
 | `ABE_TLS_KEY` | `/etc/abe/key.pem` | Its private key: PKCS#8, RSA or EC PEM (*empty = default*). |
@@ -377,7 +377,7 @@ table inet abe {
 | 3 | The TLS certificate, key or CA cannot be loaded. The log names the file. | Nothing. |
 | 1 | nvmet could not be set up. | Possibly `modprobe nvmet`. |
 | 4 | nft could not install `table inet abe`. | Ports reserved. |
-| 5 | The API could not be served (address in use, address not on this box). | Fence up, volumes re-exported. |
+| 5 | The API could not be served (address in use, address not on this box, `10.222.222.0` could not be added to `lo`). | Fence up, volumes re-exported. |
 | 101 | A Rust panic, for example mounting configfs failed. | Varies. |
 
 They are listed in the order startup checks them. systemd restarts abe 5 s

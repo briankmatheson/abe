@@ -181,9 +181,10 @@ TLS material, no nft) and exit with a distinct code.
    range; capacity is reported by `/utilization` and refused by LVM.
 6. **Excessive `.unwrap()`** — *mostly fixed*; the rest are at startup.
 7. **Port allocation race** — *fixed* by the `OPS` lock.
-8. **Listening on 0.0.0.0** — *mitigated*: still the default, but
-   `ABE_LISTEN` and `ABE_TRADDR` bind to one address, and with mTLS a
-   wide bind exposes only the handshake.
+8. **Listening on 0.0.0.0** — *fixed* for the API: `ABE_LISTEN`
+   defaults to `10.222.222.0:2` on the loopback, and lists only the
+   addresses it is given. `ABE_TRADDR` still defaults to `0.0.0.0`; with
+   mTLS and the fence a wide bind exposes only the handshake.
 9. **No TLS** — *fixed in 0.5.0*.
 10. **No volume lifecycle** — *fixed*: `/volumes`, `DELETE /id`,
     `/utilization`.

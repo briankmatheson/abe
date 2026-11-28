@@ -5,7 +5,7 @@
 # (ALT) that abe's API and nvmet both answer on. CI cannot run it (no
 # nvmet in the builder); run it on a box with nvmet before a release:
 #   sudo tests/fence-handover.sh                 # reads /etc/default/abe
-#   sudo ALT=10.22.1.2 ABE_URL=https://10.22.1.1:443 tests/fence-handover.sh
+#   sudo ALT=10.22.1.2 ABE_URL=https://10.22.1.1:2 tests/fence-handover.sh
 #
 # What it proves, with "A" = this box's default source address and "B" =
 # ALT:
@@ -30,7 +30,7 @@ else
     SCHEME=https; CURL="curl --cacert $ABE_TLS_CA --cert $ABE_TLS_CERT --key $ABE_TLS_KEY"
 fi
 if [ -z "${ABE_URL:-}" ]; then
-    listen=$(cfg ABE_LISTEN); listen=${listen:-127.0.0.1:443}
+    listen=$(cfg ABE_LISTEN); listen=${listen:-10.222.222.0:2}; listen=${listen%%,*}; listen=${listen// /}
     ABE_URL="$SCHEME://${listen/0.0.0.0/127.0.0.1}"
 fi
 URL=$ABE_URL

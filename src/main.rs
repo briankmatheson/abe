@@ -79,9 +79,73 @@ fn advertised_traddr() -> String {
         .unwrap_or_else(bind_traddr)
 }
 
-/// API listen address (ABE_LISTEN, default 0.0.0.0:443).
+/// The API's default listen address: a private address abe puts on the
+/// loopback itself, so a box with ABE_LISTEN unset serves only itself.
+const DEFAULT_LISTEN_IP: Ipv4Addr = Ipv4Addr::new(10, 222, 222, 0);
+const DEFAULT_LISTEN: &str = "10.222.222.0:2";
+
+/// API listen addresses: ABE_LISTEN, a comma-separated list of `IP:PORT`;
+/// unset or empty means DEFAULT_LISTEN.
 fn listen_addr() -> String {
-    var("ABE_LISTEN").unwrap_or_else(|_| "0.0.0.0:443".to_string())
+    var("ABE_LISTEN")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_LISTEN.to_string())
+}
+
+/// Parse an ABE_LISTEN value: `IP:PORT[,IP:PORT...]`, spaces around the
+/// commas allowed, duplicates dropped, order kept.
+fn parse_listen(s: &str) -> std::result::Result<Vec<SocketAddr>, String> {
+    let mut out: Vec<SocketAddr> = Vec::new();
+    for part in s.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            return Err(format!("empty address in {s:?}"));
+        }
+        let a: SocketAddr = part.parse().map_err(|e| format!("{part:?}: {e}"))?;
+        if !out.contains(&a) {
+            out.push(a);
+        }
+    }
+    Ok(out)
+}
+
+/// Does `addrs` need DEFAULT_LISTEN_IP on the loopback? True when one of
+/// them is that address and the box does not have it (`present`).
+fn needs_default_ip(addrs: &[SocketAddr], present: &[std::net::IpAddr]) -> bool {
+    let ip = std::net::IpAddr::V4(DEFAULT_LISTEN_IP);
+    addrs.iter().any(|a| a.ip() == ip) && !present.contains(&ip)
+}
+
+/// Make sure DEFAULT_LISTEN_IP is on `lo` when ABE_LISTEN names it (the
+/// default does): `add` runs `ip addr add 10.222.222.0/32 dev lo` when the
+/// box (`present`) lacks it. Other addresses are never added.
+fn ensure_default_ip(
+    addrs: &[SocketAddr],
+    present: &[std::net::IpAddr],
+    add: impl FnOnce(&str) -> std::result::Result<(), String>,
+) -> std::result::Result<bool, String> {
+    if !needs_default_ip(addrs, present) {
+        return Ok(false);
+    }
+    add(&format!("{DEFAULT_LISTEN_IP}/32"))?;
+    Ok(true)
+}
+
+/// `ip addr add CIDR dev lo`.
+fn ip_addr_add_lo(cidr: &str) -> std::result::Result<(), String> {
+    let out = Command::new("ip")
+        .args(["addr", "add", cidr, "dev", "lo"])
+        .output()
+        .map_err(|e| format!("ip addr add {cidr} dev lo: {e}"))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "ip addr add {cidr} dev lo: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ))
+    }
 }
 
 /// Is the API served over mutual TLS? ABE_TLS, default on; `off` means
@@ -3776,9 +3840,10 @@ async fn main() {
 }
 
 /// What `serve` needs, resolved by `listen_config` before startup side
-/// effects: the bound address and the TLS server config (None = ABE_TLS=off).
+/// effects: the addresses to bind and the TLS server config (None =
+/// ABE_TLS=off).
 struct Listen {
-    addr: SocketAddr,
+    addrs: Vec<SocketAddr>,
     tls: Option<Arc<rustls::ServerConfig>>,
 }
 
@@ -3786,7 +3851,7 @@ struct Listen {
 /// address and 3 when the cert/key/CA cannot be loaded, having changed
 /// nothing on the host.
 fn listen_config() -> Listen {
-    let addr: SocketAddr = match listen_addr().parse() {
+    let addrs = match parse_listen(&listen_addr()) {
         Ok(a) => a,
         Err(e) => {
             error!("ABE_LISTEN={:?}: {e}", listen_addr());
@@ -3805,49 +3870,127 @@ fn listen_config() -> Listen {
         warn!("ABE_TLS=off: the API is served over plain HTTP without authentication");
         None
     };
-    Listen { addr, tls }
+    Listen { addrs, tls }
 }
 
-/// Serve `app` on the address from `listen_config` over mutual TLS (or plain
-/// HTTP with ABE_TLS=off) until the process ends. Handlers get the peer
-/// address in both modes.
+/// Serve `app` on every address from `listen_config` over mutual TLS (or
+/// plain HTTP with ABE_TLS=off) until the process ends. Handlers get the
+/// peer address in both modes. Exits 5 if the default address cannot be put
+/// on the loopback or any address cannot be bound.
 async fn serve(app: Router, listen: Listen) {
-    let Listen { addr, tls } = listen;
+    let Listen { addrs, tls } = listen;
     let scheme = if tls.is_some() { "https" } else { "http" };
-    let shown = if addr.ip().is_unspecified() {
-        get_if_addrs()
-            .map(|addrs| {
-                addrs
-                    .into_iter()
-                    .filter(|i| i.ip().is_ipv4() && !i.is_loopback())
-                    .map(|i| i.ip().to_string())
-                    .collect()
-            })
-            .unwrap_or_default()
-    } else {
-        vec![addr.ip().to_string()]
-    };
-    for ip in shown {
-        println!("Listening on {scheme}://{ip}:{}", addr.port());
-    }
-    let svc = app.into_make_service_with_connect_info::<SocketAddr>();
-    let r = match tls {
-        Some(cfg) => {
-            axum_server::bind_rustls(addr, RustlsConfig::from_config(cfg))
-                .serve(svc)
-                .await
+    let ifs = get_if_addrs().unwrap_or_default();
+    let present: Vec<std::net::IpAddr> = ifs.iter().map(|i| i.ip()).collect();
+    match ensure_default_ip(&addrs, &present, ip_addr_add_lo) {
+        Ok(true) => info!("added {DEFAULT_LISTEN_IP}/32 to lo for the API"),
+        Ok(false) => {}
+        Err(e) => {
+            error!("cannot put {DEFAULT_LISTEN_IP} on lo for ABE_LISTEN: {e}");
+            std::process::exit(5);
         }
-        None => axum_server::bind(addr).serve(svc).await,
-    };
-    if let Err(e) = r {
-        error!("serving {scheme}://{addr}: {e}");
-        std::process::exit(5);
     }
+    let mut servers = tokio::task::JoinSet::new();
+    for addr in addrs {
+        let shown = if addr.ip().is_unspecified() {
+            ifs.iter()
+                .filter(|i| i.ip().is_ipv4() && !i.is_loopback())
+                .map(|i| i.ip().to_string())
+                .collect()
+        } else {
+            vec![addr.ip().to_string()]
+        };
+        for ip in shown {
+            println!("Listening on {scheme}://{ip}:{}", addr.port());
+        }
+        let svc = app
+            .clone()
+            .into_make_service_with_connect_info::<SocketAddr>();
+        let tls = tls.clone();
+        servers.spawn(async move {
+            let r = match tls {
+                Some(cfg) => {
+                    axum_server::bind_rustls(addr, RustlsConfig::from_config(cfg))
+                        .serve(svc)
+                        .await
+                }
+                None => axum_server::bind(addr).serve(svc).await,
+            };
+            (addr, r)
+        });
+    }
+    // A listener only returns on failure: one that cannot bind (or stops)
+    // ends abe, and systemd starts it again.
+    if let Some(done) = servers.join_next().await {
+        match done {
+            Ok((addr, Err(e))) => error!("serving {scheme}://{addr}: {e}"),
+            Ok((addr, Ok(()))) => error!("serving {scheme}://{addr}: stopped"),
+            Err(e) => error!("API listener: {e}"),
+        }
+    }
+    std::process::exit(5);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn listen_default_is_the_loopback_address_on_port_2() {
+        assert_eq!(
+            parse_listen(DEFAULT_LISTEN).unwrap(),
+            vec!["10.222.222.0:2".parse::<SocketAddr>().unwrap()]
+        );
+    }
+
+    #[test]
+    fn listen_takes_a_comma_separated_list() {
+        let a = parse_listen("10.222.222.0:2, 10.22.5.1:2,10.22.5.1:2").unwrap();
+        let want: Vec<SocketAddr> = vec![
+            "10.222.222.0:2".parse().unwrap(),
+            "10.22.5.1:2".parse().unwrap(),
+        ];
+        assert_eq!(a, want);
+        assert!(parse_listen("10.22.5.1:2,").is_err());
+        assert!(parse_listen("10.22.5.1").is_err());
+        assert!(parse_listen("10.22.5.1:2,nope:2").is_err());
+    }
+
+    #[test]
+    fn default_ip_is_added_to_lo_only_when_named_and_missing() {
+        let def: Vec<SocketAddr> = parse_listen(DEFAULT_LISTEN).unwrap();
+        let lo = std::net::IpAddr::V4(DEFAULT_LISTEN_IP);
+        // missing: added once, as a /32
+        let mut asked = Vec::new();
+        let added = ensure_default_ip(&def, &[], |c| {
+            asked.push(c.to_string());
+            Ok(())
+        });
+        assert_eq!(added, Ok(true));
+        assert_eq!(asked, vec!["10.222.222.0/32".to_string()]);
+        // already there: nothing runs
+        let added = ensure_default_ip(&def, &[lo], |_| panic!("must not add"));
+        assert_eq!(added, Ok(false));
+        // an explicit ABE_LISTEN without it: nothing runs
+        let mesh = parse_listen("10.22.5.1:2").unwrap();
+        assert_eq!(
+            ensure_default_ip(&mesh, &[], |_| panic!("must not add")),
+            Ok(false)
+        );
+        // the add failing is an error
+        assert!(ensure_default_ip(&def, &[], |_| Err("denied".into())).is_err());
+    }
+
+    #[test]
+    fn explicit_abe_listen_wins_and_empty_means_default() {
+        // env is process-wide; this is the only test that sets ABE_LISTEN
+        std::env::set_var("ABE_LISTEN", "10.22.5.1:2");
+        assert_eq!(listen_addr(), "10.22.5.1:2");
+        std::env::set_var("ABE_LISTEN", " ");
+        assert_eq!(listen_addr(), DEFAULT_LISTEN);
+        std::env::remove_var("ABE_LISTEN");
+        assert_eq!(listen_addr(), DEFAULT_LISTEN);
+    }
 
     // What `lvs --noheadings --units b --nosuffix --separator '|' -o LVS_FIELDS`
     // prints: a thick LV, a thin pool, a base image, two abe volumes (the
