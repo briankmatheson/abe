@@ -155,6 +155,27 @@ How the fence follows the volumes:
 The caller is recorded in the volume's `abe_client` tag, and `/volumes`
 shows who the fence lets in now as `client`.
 
+### Knocks: who keeps trying
+
+A box that lost a port (a move, a claim, a split brain) may keep its
+NVMe/TCP controller reconnecting: the kernel tries every 10 seconds, and
+with `ctrl-loss-tmo -1` for ever. The fence resets every attempt; abe also
+says so. Each SYN to an exported port from an address the port does not
+admit updates the set `knocks` (`source . port`, a packet counter per
+element, forgotten after 10 minutes of quiet). Every `ABE_KNOCK_SECS` (60)
+abe reads it and logs, at most once per `ABE_KNOCK_QUIET_SECS` (600) for
+each address and port, an address that tried at least `ABE_KNOCK_MIN` (3)
+times since the last read:
+
+```
+ERROR fence: 10.22.5.1 keeps trying to connect to port 23005 (volume ID, which the fence admits only from 10.22.0.1 (holder BOX)): 6 attempt(s) in the last 60s, each reset. That box should drop its controller (nvme disconnect) or claim the volume (POST /claim/ID). Not said again for 600s
+```
+
+The kernel does the counting; abe reads one set a minute, and the volume
+tags only when it has something to say. See them with
+`sudo nft list set inet abe knocks`. xdebbie 0.25 drops such controllers
+by itself.
+
 An initiator on the abe box itself works: the SYN-ACK back to it passes
 the same input hook, but it belongs to a connection the initiator
 started (`ct direction reply`) and is never reset.
@@ -298,6 +319,11 @@ sudo systemctl daemon-reload
   then their client is unknown. Each consumer calls `GET /id/<id>` once.
 - If `nft list table inet abe` says the table does not exist, then call
   `GET /reexport`.
+- If the journal says `fence: ADDRESS keeps trying to connect to port
+  PORT`, then the box at ADDRESS still has a controller for a volume the
+  fence gave to someone else. On that box, `sudo nvme list-subsys` shows
+  it; `sudo nvme disconnect -n ID` drops it if nothing there uses it, or
+  claim the volume for that box if it is the rightful holder.
 - If the journal warns `could not reserve ports ... from ephemeral use`,
   then a local initiator may collide with an export now and then. The
   fence still works.

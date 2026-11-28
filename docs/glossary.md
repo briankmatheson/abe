@@ -109,6 +109,10 @@ LV name, the NQN and, dashed, the namespace UUID. [Reference](reference.md#the-e
 **IOPS arbiter**: the part of abe that computes a ceiling and a
 guarantee for every export every 5 s. [Storage](storage.md#sharing-the-drive-iops-ceilings)
 
+**knock**: a connection attempt to an exported port from an address the
+fence does not admit there; counted in the nft set `knocks`, and an
+address that keeps knocking is logged at ERROR. [Network](network.md#knocks-who-keeps-trying)
+
 **layers**: how many snapshot origins lie beneath a volume; a warning
 past 10. [Storage](storage.md#bases-and-clones)
 

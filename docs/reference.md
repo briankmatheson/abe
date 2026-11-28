@@ -38,6 +38,9 @@ as unset for the variables marked *empty = default*.
 | `ABE_PORT_MAX` | `23999` | Highest. abe exits 2 unless `1 <= min <= max <= 65535`. |
 | `ABE_NFT` | `nft` on `PATH`, else `/usr/sbin/nft` | The nft binary for the port fence (*empty = default*). |
 | `ABE_FENCE_REQUIRE_CLAIM` | `0` | `1` (or `on`, `true`, `yes`): a port moves to another address only through `POST /claim`; `GET /id` and retries from another address are a 409. |
+| `ABE_KNOCK_SECS` | `60` | How often the fence's `knocks` counters are read; `0` turns knock reports off. |
+| `ABE_KNOCK_MIN` | `3` | Connection attempts between two reads that make an address a knocker: one ERROR line names it. |
+| `ABE_KNOCK_QUIET_SECS` | `600` | The same address and port are reported at most this often. |
 | `ABE_FENCE_CUT_SECS` | `10` | How long a handover waits for the old holder's nvmet connections to go before it answers 503 with the port closed. |
 | `ABE_REEXPORT_WAIT` | `90` | Seconds startup keeps retrying the re-export pass while the listen address is missing (`EADDRNOTAVAIL`). |
 
@@ -357,9 +360,18 @@ table inet abe {
         type ipv4_addr . inet_service
         comment "client ip . nvmet port opened by abe"
     }
+    set knocks {
+        type ipv4_addr . inet_service
+        size 4096
+        flags dynamic,timeout
+        timeout 10m
+        counter
+        comment "who tried a port fenced to someone else (abe logs them)"
+    }
     chain input {
         type filter hook input priority filter - 10; policy accept;
         ip saddr . tcp dport @allowed  accept
+        meta nfproto ipv4  tcp dport @ports  tcp flags & (syn | ack) == syn  update @knocks { ip saddr . tcp dport }
         tcp dport @ports  ct direction original  reject with tcp reset
         tcp dport @ports  tcp flags & (syn | ack) == syn  reject with tcp reset
         meta nfproto ipv6  tcp dport @ports  tcp flags & (syn | ack) == syn  reject with tcp reset
