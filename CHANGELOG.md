@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## 0.10.0
+
+Claims fence a volume to one holder (xdebbie #64), and the QoS guarantee
+gets a ceiling. Cut at the user's call (2026-11-28).
+
 ### Claims: one holder per volume, and the old one cut off (xdebbie #64)
 
 A second box started duplicates of the first box's VMs; one had an abe
@@ -48,6 +53,8 @@ disk, and with 0.9 both boxes could write it. Now:
   namespace (an established connection from the old address is reset and
   nothing it sends after the handover arrives). `tests/fence-handover.sh`
   does the real thing against nvmet on one box with two addresses.
+
+### QoS: a ceiling on the guarantee
 
 - IOPS arbiter: each active volume's guarantee is at most
   `ABE_QOS_GUARANTEE_IOPS` (default 250), then lowered as before to half its
