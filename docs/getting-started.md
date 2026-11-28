@@ -107,7 +107,7 @@ sudo tee -a /etc/default/abe <<'EOF'
 ABE_THIN_POOL=pool
 ABE_TRADDR=192.168.10.5
 ABE_ADVERTISE=192.168.10.5
-ABE_LISTEN=192.168.10.5:443
+ABE_LISTEN=10.222.222.0:2,192.168.10.5:2
 EOF
 ```
 
@@ -120,7 +120,7 @@ abe adds its own nftables table but touches no other rule. If the box
 has a firewall, open the API and the port range to the initiators:
 
 ```
-sudo ufw allow proto tcp from 192.168.10.0/24 to any port 443
+sudo ufw allow proto tcp from 192.168.10.0/24 to any port 2
 sudo ufw allow proto tcp from 192.168.10.0/24 to any port 23000:23999
 ```
 
@@ -138,7 +138,8 @@ listener:
 fence: table inet abe installed with 0 exported port(s), 0 open
 re-export: exported=0 already=0 failed=0 moved=0 closed=0
 vg=abe thin_pool=Some("pool") bind=192.168.10.5 advertise=192.168.10.5 nvmet=/sys/kernel/config/nvmet ports=23000-23999 nft=/usr/sbin/nft tls=true
-Listening on https://192.168.10.5:443
+Listening on https://10.222.222.0:2
+Listening on https://192.168.10.5:2
 ```
 
 ## 7. Talk to it
@@ -146,7 +147,7 @@ Listening on https://192.168.10.5:443
 On the initiator, ask abe what it is:
 
 ```
-curl --cacert ca.pem --cert client.pem --key client-key.pem https://192.168.10.5/version
+curl --cacert ca.pem --cert client.pem --key client-key.pem https://192.168.10.5:2/version
 ```
 
 ```
@@ -157,7 +158,7 @@ Make a 1 GiB volume. abe partitions it, exports it, then spends 8
 seconds measuring it with fio before it answers:
 
 ```
-curl --cacert ca.pem --cert client.pem --key client-key.pem "https://192.168.10.5/configure?size=1G"
+curl --cacert ca.pem --cert client.pem --key client-key.pem "https://192.168.10.5:2/configure?size=1G"
 ```
 
 ```
@@ -195,7 +196,7 @@ sudo mkfs.ext4 /dev/disk/by-partlabel/4c0f...e1
 
 ```
 sudo nvme disconnect -n 4c0f...e1
-curl --cacert ca.pem --cert client.pem --key client-key.pem -X DELETE https://192.168.10.5/id/4c0f...e1
+curl --cacert ca.pem --cert client.pem --key client-key.pem -X DELETE https://192.168.10.5:2/id/4c0f...e1
 ```
 
 ## If it does not work
@@ -207,7 +208,8 @@ curl --cacert ca.pem --cert client.pem --key client-key.pem -X DELETE https://19
 - If abe exits with status 4, then nft could not load abe's table. Check
   that `nftables` is installed and `nft --version` says 1.0.7 or later.
 - If abe exits with status 5, then it could not bind `ABE_LISTEN`:
-  something else has port 443, or the address is not on this box yet.
+  something else has port 2, an address is not on this box yet, or abe
+  could not add `10.222.222.0` to `lo`.
 - If curl fails during the handshake (`alert`, `certificate required`),
   then you did not pass a client certificate, or it is not from the CA in
   `ABE_TLS_CA`.

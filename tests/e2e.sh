@@ -4,7 +4,7 @@
 # scenarios a systemd unit called abe on this host. Every scenario cleans
 # up after itself; whatever is left on exit is deleted too.
 #   sudo tests/e2e.sh                       # reads /etc/default/abe
-#   sudo ABE_URL=https://10.22.1.1:443 tests/e2e.sh
+#   sudo ABE_URL=https://10.22.1.1:2 tests/e2e.sh
 #   sudo ABE_TLS=off ABE_URL=http://127.0.0.1:8080 tests/e2e.sh
 #
 # Scenarios: the original create/connect/write/read/clone/delete pass, then
@@ -29,9 +29,10 @@ else
     SCHEME=https; CURL="curl --cacert $ABE_TLS_CA --cert $ABE_TLS_CERT --key $ABE_TLS_KEY"
 fi
 # Default to the address abe is bound to on this host (ABE_LISTEN), else
-# the loopback. A wildcard bind is reached through the loopback.
+# abe's default (10.222.222.0:2, on lo). A list is reached at its first
+# address; a wildcard bind is reached through the loopback.
 if [ -z "${ABE_URL:-}" ]; then
-    listen=$(cfg ABE_LISTEN); listen=${listen:-127.0.0.1:443}
+    listen=$(cfg ABE_LISTEN); listen=${listen:-10.222.222.0:2}; listen=${listen%%,*}; listen=${listen// /}
     ABE_URL="$SCHEME://${listen/0.0.0.0/127.0.0.1}"
 fi
 URL=$ABE_URL

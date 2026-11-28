@@ -15,8 +15,12 @@
 # other machines; 0.0.0.0 is meaningless to them.
 #ABE_ADVERTISE=
 
-# API listen address (default: 0.0.0.0:443).
-#ABE_LISTEN=0.0.0.0:443
+# API listen addresses, IP:PORT, comma-separated (default: 10.222.222.0:2,
+# which abe adds to lo itself, so the API serves only this box). To serve
+# other boxes, list this box's mesh address too, e.g.
+# ABE_LISTEN=10.222.222.0:2,10.22.1.1:2. An explicit value replaces the
+# default; abe adds 10.222.222.0 to lo only when the list names it.
+#ABE_LISTEN=10.222.222.0:2
 
 # The API is served over mutual TLS: abe presents ABE_TLS_CERT/KEY and only
 # accepts clients whose certificate chains to ABE_TLS_CA. ABE_TLS=off serves

@@ -36,8 +36,11 @@ Or use XDebbie VM with `dataDiskGib` set.
 Put the server certificate, its key and the client CA at
 `/etc/abe/{cert,key,ca}.pem` (or set `ABE_TLS_CERT` / `ABE_TLS_KEY` /
 `ABE_TLS_CA` in `/etc/default/abe`). `README.md`, section "TLS", has the
-openssl commands for a standalone CA. If the host firewall filters
-input, let 443 and the nvmet range 23000:23999 through on the interface
+openssl commands for a standalone CA. The API listens on
+`10.222.222.0:2` (abe puts that address on `lo`), so only this box can
+reach it until `ABE_LISTEN` lists another address, for example
+`ABE_LISTEN=10.222.222.0:2,10.22.1.1:2`. If the host firewall filters
+input, let the API port (2) and the nvmet range 23000:23999 through on the interface
 initiators use; abe's own table (`inet abe`) narrows each port to the
 client that asked for it.
 
@@ -55,7 +58,7 @@ sudo systemctl status abe
 ```bash
 # Configure creates a 10G volume (see README.md for ?bytes=, ?name=, ...)
 CURL="curl --cacert ca.pem --cert client.pem --key client-key.pem"
-$CURL https://abe-server/configure
+$CURL https://abe-server:2/configure
 ```
 
 Response (abridged):
@@ -73,7 +76,7 @@ The port is open only to `client`, the address the request came from.
 ### Attach Existing Volume
 
 ```bash
-$CURL https://abe-server/id/{uuid}
+$CURL https://abe-server:2/id/{uuid}
 ```
 
 ## Integration with XDebbie

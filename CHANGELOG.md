@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- The default listen address is `10.222.222.0:2` on the loopback (was
+  `0.0.0.0:443`): with `ABE_LISTEN` unset abe adds `10.222.222.0/32` to
+  `lo` if it is missing (logged; the package now depends on `iproute2`)
+  and serves only this box. Set `ABE_LISTEN` to serve other boxes.
+  Port 2 is what the deployed boxes already use. Docs, examples, the
+  Makefile health check, the e2e scripts and the ufw lines say port 2.
+- `ABE_LISTEN` takes a comma-separated list, each address bound, one
+  `Listening on` line each: `ABE_LISTEN=10.222.222.0:2,10.22.1.1:2` is
+  the normal setting for a box that serves others. Exit 5 if any of them
+  cannot be bound. An empty value means the default.
+- Upgrading: an explicit `ABE_LISTEN` is used as before. A box that
+  relied on the `0.0.0.0:443` default must set `ABE_LISTEN` (for example
+  `ABE_LISTEN=10.222.222.0:2,ADDRESS:2`, or `ADDRESS:443` to keep the old
+  port) before upgrading, or its remote clients lose it.
+
 ## 0.10.0
 
 Claims fence a volume to one holder (xdebbie #64), and the QoS guarantee

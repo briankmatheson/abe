@@ -18,7 +18,7 @@ initiators to connect to (`traddr`). [Network](network.md#nvmet-listen-and-adver
 **allowed**: the nft set of `client ip . port` pairs the fence lets in.
 [Network](network.md#the-port-fence)
 
-**API**: abe's HTTPS interface on `ABE_LISTEN`, twelve routes.
+**API**: abe's HTTPS interface on `ABE_LISTEN` (`10.222.222.0:2`, on the loopback, by default), twelve routes.
 [Reference](reference.md#api)
 
 **base**: a raw volume tagged `abe_base=<image>` that holds one disk
@@ -112,7 +112,7 @@ guarantee for every export every 5 s. [Storage](storage.md#sharing-the-drive-iop
 **layers**: how many snapshot origins lie beneath a volume; a warning
 past 10. [Storage](storage.md#bases-and-clones)
 
-**listener**: the API socket on `ABE_LISTEN`. [Network](network.md#the-api-listener-and-tls)
+**listener**: an API socket, one per address in `ABE_LISTEN`. [Network](network.md#the-api-listener-and-tls)
 
 **lock (OPS)**: the one process-wide lock every LVM and nvmet change runs
 under. [Storage](storage.md#make-a-volume)

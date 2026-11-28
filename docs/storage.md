@@ -14,7 +14,7 @@ exports them all again when it starts.
 The examples use `$ABE` for the API and `$C` for the curl options:
 
 ```
-ABE=https://10.22.1.1
+ABE=https://10.22.1.1:2
 C="--cacert ca.pem --cert client.pem --key client-key.pem"
 ```
 

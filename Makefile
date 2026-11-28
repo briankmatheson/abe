@@ -29,7 +29,8 @@ SSH_USER ?= $(USER)
 VERIFY := . /etc/default/abe 2>/dev/null; \
   if [ x$${ABE_TLS:-on} = xoff ]; then CURL=curl; S=http; \
   else CURL='sudo curl --cacert '$${ABE_TLS_CA:-/etc/abe/ca.pem}' --cert '$${ABE_TLS_CERT:-/etc/abe/cert.pem}' --key '$${ABE_TLS_KEY:-/etc/abe/key.pem}; S=https; fi; \
-  U=$$S://$$(echo $${ABE_LISTEN:-127.0.0.1:443} | sed s/0.0.0.0/127.0.0.1/)/version; \
+  L=$${ABE_LISTEN:-10.222.222.0:2}; L=$${L%%,*}; \
+  U=$$S://$$(echo $$L | sed s/0.0.0.0/127.0.0.1/)/version; \
   for i in 1 2 3 4 5 6 7 8 9 10; do $$CURL -sf $$U && { echo; break; }; [ $$i = 10 ] && { echo '!! abe is not answering' $$U '-- see: sudo journalctl -u abe -n 20 and /etc/default/abe'; exit 1; }; sleep 1; done
 REMOTE_VERIFY = $(subst $$,\$$,$(VERIFY))
 

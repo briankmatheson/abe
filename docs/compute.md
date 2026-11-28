@@ -18,7 +18,7 @@ consumer to another box; its data cannot move between abes yet.
    same box:
 
    ```
-   curl --cacert ca.pem --cert client.pem --key client-key.pem https://10.22.1.1/id/VOLUME_ID
+   curl --cacert ca.pem --cert client.pem --key client-key.pem https://10.22.1.1:2/id/VOLUME_ID
    ```
 
 2. Connect. The reply's `message` is the command:
