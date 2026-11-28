@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+## 0.11.0
+
+The API listens on `10.222.222.0:2` by default, `ABE_LISTEN` takes a list,
+and addresses that keep knocking on a port fenced to someone else are
+logged at ERROR.
+
+**Upgrade notes**
+- With `ABE_LISTEN` unset, abe now serves only this box (`10.222.222.0:2`
+  on `lo`). A box serving others sets `ABE_LISTEN` explicitly, e.g.
+  `10.222.222.0:2,10.22.X.1:2`. Boxes that already set `ABE_LISTEN`
+  (timesink, simplyaviary) are unaffected.
+- The package depends on `iproute2`.
+- Before upgrading from 0.9 to this release on any box: check each volume's
+  fence (`GET /claim/<id>`) names the host actually using it, and fix any
+  that don't first -- 0.10+ enforces the fence on its first re-export.
+
 - The default listen address is `10.222.222.0:2` on the loopback (was
   `0.0.0.0:443`): with `ABE_LISTEN` unset abe adds `10.222.222.0/32` to
   `lo` if it is missing (logged; the package now depends on `iproute2`)
