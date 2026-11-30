@@ -110,7 +110,10 @@ fn env_num(k: &str) -> Option<f64> {
 /// `None` for `0`, `off`, `max`, `none` or nonsense.
 pub fn parse_bytes(s: &str) -> Option<f64> {
     let s = s.trim().trim_end_matches("/s").trim();
-    if matches!(s.to_ascii_lowercase().as_str(), "" | "0" | "off" | "max" | "none") {
+    if matches!(
+        s.to_ascii_lowercase().as_str(),
+        "" | "0" | "off" | "max" | "none"
+    ) {
         return None;
     }
     let split = s
@@ -747,14 +750,20 @@ mod tests {
         let d: Vec<(&str, f64)> = d.iter().map(|(k, v)| (k.as_str(), *v)).collect();
         assert_eq!(alloc(&p(), &d)["v0"].guarantee_iops, Some(352));
         // few active: 2 → fair 12800, half 6400; 33% split 5280.
-        assert_eq!(alloc(&p(), &[("a", 1.0), ("b", 1.0)])["a"].guarantee_iops, Some(5280));
+        assert_eq!(
+            alloc(&p(), &[("a", 1.0), ("b", 1.0)])["a"].guarantee_iops,
+            Some(5280)
+        );
     }
 
     #[test]
     fn guarantee_is_at_most_the_fixed_iops() {
         let mut q = p();
         q.iops.guarantee = 250.0;
-        assert_eq!(alloc(&q, &[("a", 1.0), ("b", 1.0)])["a"].guarantee_iops, Some(250));
+        assert_eq!(
+            alloc(&q, &[("a", 1.0), ("b", 1.0)])["a"].guarantee_iops,
+            Some(250)
+        );
         // many volumes: the percentage split is lower still and wins.
         let d: Vec<(String, f64)> = (0..60).map(|i| (format!("v{i}"), 10.0)).collect();
         let d: Vec<(&str, f64)> = d.iter().map(|(k, v)| (k.as_str(), *v)).collect();
@@ -845,7 +854,10 @@ mod tests {
         let (l, a) = bw(&[("a", 0.0, 500.0), ("b", 1.0, 1.0)]);
         let (r, contended) = allocate(&pb(), &l, &a);
         assert!(!contended);
-        assert!(r.values().all(|x| x.ceiling_bps == Some(200_000_000)), "{r:?}");
+        assert!(
+            r.values().all(|x| x.ceiling_bps == Some(200_000_000)),
+            "{r:?}"
+        );
         assert_eq!(r["a"].guarantee_bps, Some(5_000_000));
     }
 
