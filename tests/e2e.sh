@@ -166,8 +166,15 @@ fi
 
 del "$id"
 $CURL -sf "$URL/volumes" | jq -e --arg id "$id" 'map(select(.id==$id)) | length == 0' >/dev/null || fail "still listed after delete"
-[ "$(status DELETE "/id/$id")" = 404 ] || fail "second delete not 404"
-pass "disconnect + delete"
+# 200 while the background wipe runs (wipe-<id> still there), 404 after
+case "$(status DELETE "/id/$id")" in 200|404) ;; *) fail "second delete not 200/404" ;; esac
+for _ in $(seq 1 60); do
+    lvs --noheadings -o lv_name "$VG" 2>/dev/null | grep -q "wipe-$id" || break
+    sleep 1
+done
+! lvs --noheadings -o lv_name "$VG" 2>/dev/null | grep -q "wipe-$id" || fail "wipe-$id still there after 60 s"
+[ "$(status DELETE "/id/$id")" = 404 ] || fail "delete after the wipe not 404"
+pass "disconnect + delete (wiped and removed)"
 
 # ---- 2. port reuse: A B C, delete B, D gets B's port ----------------------
 
