@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- Deleting a volume wipes its data. The DELETE renames the LV
+  `wipe-<id>` and answers at once; in the background abe discards a thin
+  volume or zeroes a thick one in full, then runs `lvremove`. Wipes run one
+  at a time at low I/O priority and start again after a restart. A thick
+  volume whose zeroing fails is kept, so its extents never reach a new
+  volume dirty. A repeated DELETE during the wipe answers 200.
+- Startup checks the thin pool's `zero` setting too: with zeroing off a
+  new volume can read a deleted one's data, logged at ERROR with the fix
+  (`lvchange -Zy`). `warn_if_discards_ignored` became
+  `warn_thin_pool_settings`.
+
 ## 0.11.0
 
 The API listens on `10.222.222.0:2` by default, `ABE_LISTEN` takes a list,

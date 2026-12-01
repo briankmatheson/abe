@@ -2937,27 +2937,70 @@ fn parse_parted_part1(text: &str) -> Option<(u64, String)> {
     })
 }
 
-/// Startup check: a thin pool with `discards=ignore` cannot give the fio
-/// region back, so the trim after each create is wasted.
-fn warn_if_discards_ignored() {
+/// Startup check of the thin pool's settings:
+/// - `discards=ignore`: the fio region and deleted volumes cannot be given
+///   back to the pool, so the trims after each create and delete are wasted;
+/// - `zero` off: a chunk the pool hands out keeps whatever an earlier,
+///   deleted volume left in it, and a new volume reads that old data
+///   wherever it has not written yet. LVM zeroes by default; turned off it
+///   saves a write per new chunk at the cost of leaking data between
+///   volumes.
+fn warn_thin_pool_settings() {
     let Some(pool) = thin_pool() else { return };
     let vg = vg_name();
     let out = Command::new("/usr/sbin/lvs")
         .env("LC_ALL", "C")
-        .args(["--noheadings", "-o", "discards", &format!("{vg}/{pool}")])
+        .args([
+            "--noheadings",
+            "--binary",
+            "--separator",
+            "|",
+            "-o",
+            "discards,zero",
+            &format!("{vg}/{pool}"),
+        ])
         .lvm_output();
-    match out {
-        Ok(o) if o.status.success() => {
-            if String::from_utf8_lossy(&o.stdout).trim() == "ignore" {
-                warn!("thin pool discards=ignore: the fio region cannot be returned to the pool; run lvchange --discards passdown {vg}/{pool}");
-            }
+    let text = match out {
+        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).to_string(),
+        Ok(o) => {
+            warn!(
+                "cannot read the settings of thin pool {vg}/{pool}: {}",
+                String::from_utf8_lossy(&o.stderr).trim()
+            );
+            return;
         }
-        Ok(o) => warn!(
-            "cannot read the discard mode of {vg}/{pool}: {}",
-            String::from_utf8_lossy(&o.stderr).trim()
-        ),
-        Err(e) => warn!("cannot read the discard mode of {vg}/{pool}: {e}"),
+        Err(e) => {
+            warn!("cannot read the settings of thin pool {vg}/{pool}: {e}");
+            return;
+        }
+    };
+    let Some((discards, zero)) = parse_pool_settings(&text) else {
+        warn!(
+            "cannot parse the settings of thin pool {vg}/{pool}: {:?}",
+            text.trim()
+        );
+        return;
+    };
+    if discards == "ignore" {
+        warn!("thin pool discards=ignore: the fio region and deleted volumes cannot be returned to the pool; run lvchange --discards passdown {vg}/{pool}");
     }
+    if zero == Some(false) {
+        error!("thin pool {vg}/{pool} does not zero new chunks: a new volume can read data a deleted volume left behind; run lvchange -Zy {vg}/{pool}");
+    }
+}
+
+/// Parse `lvs --noheadings --binary --separator '|' -o discards,zero`:
+/// the discard mode and whether zeroing is on (`None` when lvs left it
+/// blank).
+fn parse_pool_settings(text: &str) -> Option<(String, Option<bool>)> {
+    let line = text.lines().find(|l| !l.trim().is_empty())?;
+    let (d, z) = line.split_once('|')?;
+    let zero = match z.trim() {
+        "1" => Some(true),
+        "0" => Some(false),
+        _ => None,
+    };
+    Some((d.trim().to_string(), zero))
 }
 
 /// Pull the write numbers out of `fio --output-format=json`.
@@ -3034,11 +3077,19 @@ async fn detach(EP(id): EP<String>) -> std::result::Result<Json<Message>, ApiErr
         .map(Json)
 }
 
-/// Under OPS: unexport and lvremove.
+/// Under OPS: unexport, then hand the LV to the wiper (see `wipe_and_remove`).
+/// The LV is renamed `wipe-<id>` here, under the lock, so from this moment
+/// it is no longer a volume: not listed, not found by name, not exported
+/// again at startup. Its space stays allocated until the wipe is done, so a
+/// new volume can never be given these extents while they still hold data.
 fn remove_volume(id: &str) -> Res<Message> {
     let lv = lv_path_for_uuid(id);
     let exported = existing_export(id).is_some();
     if !exported && !Path::new(&lv).exists() {
+        // A replayed DELETE while the wipe runs: it is as good as gone.
+        if Path::new(&lv_path_for_uuid(&wipe_name(id))).exists() {
+            return Ok(deleted_message(id, None, "deleted {id} (still wiping)"));
+        }
         return Err(Fail::not_found(id));
     }
     if let Ok(lvs) = list_lvs() {
@@ -3058,17 +3109,34 @@ fn remove_volume(id: &str) -> Res<Message> {
     let port = remove_export(id).map_err(Fail::ctx("nvmet teardown"))?;
     if Path::new(&lv).exists() {
         remove_holders(&lv).map_err(Fail::ctx("remove partition mappings"))?;
-        check(
-            Command::new("/usr/sbin/lvremove")
-                .args(["-y", &lv])
-                .lvm_output()
-                .map_err(Fail::ctx("lvremove"))?,
-            "lvremove",
-        )
-        .map_err(Fail::ctx("lvremove"))?;
+        let lvs = list_lvs().unwrap_or_default();
+        if thick_snapshot_of(&lvs, id) {
+            // Zeroing a thick origin would copy every block into its
+            // snapshots first. abe never makes these (clones are thin), so
+            // this is someone's hand-made snapshot: leave its data alone.
+            warn!("{id} has thick snapshots; removing it without wiping");
+            lvremove(&lv).map_err(Fail::ctx("lvremove"))?;
+        } else {
+            let wipe = wipe_name(id);
+            check(
+                Command::new("/usr/sbin/lvrename")
+                    .args([&vg_name(), id, &wipe])
+                    .lvm_output()
+                    .map_err(Fail::ctx("lvrename"))?,
+                "lvrename",
+            )
+            .map_err(Fail::ctx("lvrename"))?;
+            info!("{id}: unexported, renamed {wipe}; wiping in the background");
+            spawn_wipe(wipe);
+        }
     }
-    Ok(Message {
-        message: format!("deleted {id}"),
+    Ok(deleted_message(id, port, "deleted {id}"))
+}
+
+/// The reply to a delete. `text` has `{id}` replaced by the id.
+fn deleted_message(id: &str, port: Option<String>, text: &str) -> Message {
+    Message {
+        message: text.replace("{id}", id),
         nqn: id.to_string(),
         id: id.to_string(),
         port: port.unwrap_or_default(),
@@ -3079,7 +3147,137 @@ fn remove_volume(id: &str) -> Res<Message> {
         base: None,
         sealed: None,
         client: None,
-    })
+    }
+}
+
+/// A deleted volume waiting for its wipe is renamed `wipe-<id>`. That name
+/// is not 32 hex characters, so everything that looks for volumes
+/// (`is_volume_id`) passes over it, and it survives a restart.
+const WIPE_PREFIX: &str = "wipe-";
+
+fn wipe_name(id: &str) -> String {
+    format!("{WIPE_PREFIX}{id}")
+}
+
+/// The volume id behind a `wipe-<id>` LV name.
+fn wiping_id(name: &str) -> Option<&str> {
+    name.strip_prefix(WIPE_PREFIX).filter(|id| is_volume_id(id))
+}
+
+/// Does `id` have a thick (old-style, copy-on-write) snapshot? Thin
+/// snapshots share blocks by reference and keep their data whatever
+/// happens to their origin; thick ones copy each block before it is
+/// overwritten.
+fn thick_snapshot_of(lvs: &[Lv], id: &str) -> bool {
+    lvs.iter()
+        .any(|l| l.origin.as_deref() == Some(id) && l.segtype != "thin")
+}
+
+fn lvremove(lv: &str) -> Result<()> {
+    check(
+        Command::new("/usr/sbin/lvremove")
+            .args(["-y", lv])
+            .lvm_output()?,
+        "lvremove",
+    )
+}
+
+/// One wipe at a time: zeroing is as fast as the drive writes, and two at
+/// once would only halve each other while the live exports wait.
+static WIPES: Mutex<()> = Mutex::new(());
+
+fn spawn_wipe(name: String) {
+    std::thread::spawn(move || wipe_and_remove(&name));
+}
+
+/// What wiping a volume runs. A thin volume is discarded: its chunks go
+/// back to the pool, and with `discards=passdown` the drive is told too. A
+/// thick one is zeroed in full (`--zeroout`, write-zeroes where the drive
+/// has it): its extents go straight back to the VG for the next volume, so
+/// they must be blank first. At the lowest best-effort I/O priority, so the
+/// live exports come first.
+fn wipe_command(dev: &str, thin: bool) -> Command {
+    let mut cmd = Command::new("ionice");
+    cmd.args(["-c", "2", "-n", "7", "blkdiscard", "--force"]);
+    if !thin {
+        cmd.arg("--zeroout");
+    }
+    cmd.arg(dev);
+    cmd
+}
+
+/// Outside OPS (nothing else touches a `wipe-` LV): discard or zero the
+/// whole LV, then lvremove it under OPS. A thin volume is removed even if
+/// the discard failed (the pool hands out fresh chunks zeroed when its
+/// `zero` is on; see `warn_thin_pool_settings`). A thick one whose zeroing
+/// failed is kept, so its extents are not handed out dirty: it is tried
+/// again at the next start, or removed by hand.
+fn wipe_and_remove(name: &str) {
+    let _one = WIPES.lock().unwrap_or_else(|e| e.into_inner());
+    let dev = lv_path_for_uuid(name);
+    let lvs = match list_lvs() {
+        Ok(l) => l,
+        Err(e) => {
+            error!("{name}: cannot list LVs to wipe it ({e}); it stays until the next start");
+            return;
+        }
+    };
+    let Some(lv) = lvs.iter().find(|l| l.name == name) else {
+        info!("{name}: already gone");
+        return;
+    };
+    let thin = lv.segtype == "thin";
+    // The partition map udev made for the GPT holds the LV open, and
+    // blkdiscard wants it to itself.
+    if let Err(e) = remove_holders(&dev) {
+        warn!("{name}: cannot remove partition mappings: {e}");
+    }
+    let started = std::time::Instant::now();
+    let wiped = wipe_command(&dev, thin)
+        .output()
+        .and_then(|o| check(o, "blkdiscard"));
+    match wiped {
+        Ok(()) => info!(
+            "{name}: {} {} bytes in {:.1}s",
+            if thin { "discarded" } else { "zeroed" },
+            lv.bytes,
+            started.elapsed().as_secs_f64()
+        ),
+        Err(e) if thin => warn!("{name}: discard failed ({e}); removing it anyway"),
+        Err(e) => {
+            error!(
+                "{name}: zeroing failed ({e}); kept so its old data is not handed to a new volume. \
+                 abe tries again at its next start; or wipe it and run lvremove {}/{name}",
+                vg_name()
+            );
+            return;
+        }
+    }
+    let removed = with_ops(|| {
+        // udev may have mapped the GPT partition again after the rename
+        remove_holders(&dev)?;
+        lvremove(&dev)
+    });
+    match removed {
+        Ok(()) => info!("{name}: removed"),
+        Err(e) => error!("{name}: lvremove failed after the wipe: {e}"),
+    }
+}
+
+/// At startup: finish the wipes a restart (or crash) interrupted.
+fn resume_wipes() {
+    match list_lvs() {
+        Ok(lvs) => {
+            for l in lvs.iter().filter(|l| wiping_id(&l.name).is_some()) {
+                info!(
+                    "{}: wipe interrupted by a restart; starting it again",
+                    l.name
+                );
+                spawn_wipe(l.name.clone());
+            }
+        }
+        Err(e) => warn!("cannot look for interrupted wipes: {e}"),
+    }
 }
 
 /// GET /volumes: every volume in the VG (exported or not).
@@ -3910,7 +4108,7 @@ async fn main() {
         std::process::exit(1);
     }
 
-    warn_if_discards_ignored();
+    warn_thin_pool_settings();
     reserve_ports(Path::new(RESERVED_PORTS), port_min, port_max);
 
     // The fence goes up before anything is exported, already holding the
@@ -3927,6 +4125,9 @@ async fn main() {
     // Everything exported before the restart comes back before the first
     // request can be served, so nobody sees a half-restored target.
     reexport_at_startup().await;
+
+    // Volumes deleted before the restart whose wipe had not finished.
+    resume_wipes();
 
     // Who keeps knocking on a port fenced to someone else: an ERROR line
     // each, at most every ABE_KNOCK_QUIET_SECS per address and port.
@@ -4645,6 +4846,85 @@ mod tests {
         assert!(!is_volume_id("base-xdebbie-base"));
         assert!(!is_volume_id("0123456789abcdef0123456789abcde"));
         assert!(!is_volume_id("0123456789abcdef0123456789abcdeg"));
+    }
+
+    #[test]
+    fn wipe_names_are_not_volumes() {
+        let id = "0123456789abcdef0123456789abcdef";
+        let w = wipe_name(id);
+        assert_eq!(w, "wipe-0123456789abcdef0123456789abcdef");
+        // nothing that looks for volumes sees it
+        assert!(!is_volume_id(&w));
+        assert_eq!(wiping_id(&w), Some(id));
+        assert_eq!(wiping_id(id), None);
+        assert_eq!(wiping_id("wipe-pool"), None);
+        assert_eq!(wiping_id("base-xdebbie-base"), None);
+    }
+
+    #[test]
+    fn wiping_lvs_drop_out_of_lookups() {
+        let id = "0123456789abcdef0123456789abcdef";
+        let lvs = parse_lvs(&format!(
+            "  wipe-{id}|1073741824|pool||5.00|||thin|abe_name=vol-a,abe_port=44001|active\n"
+        ));
+        assert_eq!(lvs.len(), 1);
+        assert!(find_tagged(&lvs, "abe_name=vol-a").is_none());
+        assert!(find_tagged(&lvs, "abe_port=44001").is_none());
+        let u = summarize("abe", None, &lvs, 10 << 30, 9 << 30).unwrap();
+        assert_eq!(u.volumes, 0);
+    }
+
+    #[test]
+    fn thick_snapshots_block_the_wipe() {
+        let id = "0123456789abcdef0123456789abcdef";
+        let thin = parse_lvs(&format!(
+            "  {id}|1073741824|pool||5.00|||thin||active\n  \
+             fedcba9876543210fedcba9876543210|1073741824|pool|{id}|5.00|||thin||active\n"
+        ));
+        assert!(!thick_snapshot_of(&thin, id));
+        let thick = parse_lvs(&format!(
+            "  {id}|1073741824||||||linear||active\n  \
+             snap|1073741824||{id}||||linear||active\n"
+        ));
+        assert!(thick_snapshot_of(&thick, id));
+        assert!(!thick_snapshot_of(&thick, "snap"));
+    }
+
+    #[test]
+    fn wipe_command_by_pool_kind() {
+        let args = |c: &Command| {
+            std::iter::once(c.get_program())
+                .chain(c.get_args())
+                .map(|a| a.to_string_lossy().to_string())
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        assert_eq!(
+            args(&wipe_command("/dev/abe/wipe-x", true)),
+            "ionice -c 2 -n 7 blkdiscard --force /dev/abe/wipe-x"
+        );
+        assert_eq!(
+            args(&wipe_command("/dev/abe/wipe-x", false)),
+            "ionice -c 2 -n 7 blkdiscard --force --zeroout /dev/abe/wipe-x"
+        );
+    }
+
+    #[test]
+    fn pool_settings_parse() {
+        assert_eq!(
+            parse_pool_settings("  passdown|1\n"),
+            Some(("passdown".to_string(), Some(true)))
+        );
+        assert_eq!(
+            parse_pool_settings("\n  ignore|0  \n"),
+            Some(("ignore".to_string(), Some(false)))
+        );
+        assert_eq!(
+            parse_pool_settings("  nopassdown|\n"),
+            Some(("nopassdown".to_string(), None))
+        );
+        assert_eq!(parse_pool_settings(""), None);
+        assert_eq!(parse_pool_settings("garbage"), None);
     }
 
     // ---- TLS --------------------------------------------------------------
