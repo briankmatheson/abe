@@ -2657,16 +2657,43 @@ fn io_pressure_avg60() -> Option<f64> {
         .and_then(|v| v.parse().ok())
 }
 
-/// Measure the drive for the IOPS arbiter: a scratch LV, ABE_QOS_FIO_SECONDS
-/// (10, after 2 s of warm-up) of 4k random writes at iodepth 32 from 4 jobs,
-/// the LV removed again. Total write IOPS. The LV is made and removed under
-/// OPS; fio runs outside it.
+/// One fio write run on `dev` for the arbiter; its results.
+fn fio_probe(dev: &str, rw: &str, bs: &str, iodepth: u32, jobs: u32, secs: u64) -> Result<Perf> {
+    let out = Command::new("fio")
+        .args([
+            "--name=abe-qos",
+            "--filename",
+            dev,
+            &format!("--rw={rw}"),
+            &format!("--bs={bs}"),
+            &format!("--iodepth={iodepth}"),
+            &format!("--numjobs={jobs}"),
+            "--group_reporting",
+            "--direct=1",
+            "--ioengine=libaio",
+            "--time_based",
+            "--ramp_time=2",
+            "--runtime",
+            &secs.to_string(),
+            "--output-format=json",
+        ])
+        .output()?;
+    check(out.clone(), "fio")?;
+    parse_fio(&String::from_utf8_lossy(&out.stdout), bs, iodepth)
+        .ok_or_else(|| Error::other("fio printed no write results"))
+}
+
+/// Measure the drive for the QoS arbiter: a scratch LV, ABE_QOS_FIO_SECONDS
+/// (10, after 2 s of warm-up) of 4k random writes at iodepth 32 from 4 jobs
+/// (write IOPS), then as long of 1M sequential writes at iodepth 16 (write
+/// bytes/s), the LV removed again. The LV is made and removed under OPS;
+/// fio runs outside it.
 ///
 /// Only on a quiet drive: a full-depth fio on a busy hub stalls everything
 /// sharing it (etcd, on an xdebbie hub), so this refuses, and the arbiter
 /// tries again later, while I/O pressure (PSI some avg60) is over
 /// ABE_QOS_QUIET_PCT (2) percent.
-pub fn measure_drive() -> Result<f64> {
+pub fn measure_drive() -> Result<qos::Measured> {
     const LV: &str = "abe-qos-probe";
     let quiet = var("ABE_QOS_QUIET_PCT")
         .ok()
@@ -2689,26 +2716,15 @@ pub fn measure_drive() -> Result<f64> {
         create_lv(LV, "4G", true)
     })?;
     let dev = lv_path_for_uuid(LV);
-    info!("qos: measuring the drive: {secs}s of 4k random writes, iodepth 32, 4 jobs, on {dev}");
-    let out = Command::new("fio")
-        .args([
-            "--name=abe-qos",
-            "--filename",
-            &dev,
-            "--rw=randwrite",
-            "--bs=4k",
-            "--iodepth=32",
-            "--numjobs=4",
-            "--group_reporting",
-            "--direct=1",
-            "--ioengine=libaio",
-            "--time_based",
-            "--ramp_time=2",
-            "--runtime",
-            &secs.to_string(),
-            "--output-format=json",
-        ])
-        .output();
+    info!(
+        "qos: measuring the drive on {dev}: {secs}s of 4k random writes (iodepth 32, 4 jobs), \
+         then {secs}s of 1M sequential writes (iodepth 16)"
+    );
+    let iops = fio_probe(&dev, "randwrite", "4k", 32, 4, secs);
+    let bw = match &iops {
+        Ok(_) => fio_probe(&dev, "write", "1M", 16, 1, secs),
+        Err(_) => Err(Error::other("skipped")),
+    };
     let thin = thin_pool().is_some();
     let size = 4u64 << 30;
     let _ = trim(
@@ -2723,11 +2739,10 @@ pub fn measure_drive() -> Result<f64> {
         rollback_lv(LV);
         Ok::<(), Error>(())
     })?;
-    let out = out?;
-    check(out.clone(), "fio")?;
-    let perf = parse_fio(&String::from_utf8_lossy(&out.stdout), "4k", 32)
-        .ok_or_else(|| Error::other("fio printed no write results"))?;
-    Ok(perf.write_iops)
+    Ok(qos::Measured {
+        iops: iops?.write_iops,
+        bps: bw?.write_mib_s * 1024.0 * 1024.0,
+    })
 }
 
 /// Best effort `lvremove` of a volume whose creation failed half-way.
@@ -3062,9 +3077,16 @@ async fn qos_one(EP(id): EP<String>) -> Json<serde_json::Value> {
         "id": id,
         "enabled": r.enabled,
         "contended": r.contended,
-        "ceiling_iops": v.map(|a| a.ceiling_iops),
-        "guarantee_iops": v.map(|a| a.guarantee_iops),
+        "ceiling_iops": v.and_then(|a| a.ceiling_iops),
+        "read_ceiling_iops": v.and_then(|a| a.read_ceiling_iops),
+        "write_ceiling_iops": v.and_then(|a| a.write_ceiling_iops),
+        "guarantee_iops": v.and_then(|a| a.guarantee_iops),
         "demand_iops": v.map(|a| a.demand_iops),
+        "ceiling_bps": v.and_then(|a| a.ceiling_bps),
+        "read_ceiling_bps": v.and_then(|a| a.read_ceiling_bps),
+        "write_ceiling_bps": v.and_then(|a| a.write_ceiling_bps),
+        "guarantee_bps": v.and_then(|a| a.guarantee_bps),
+        "demand_bps": v.map(|a| a.demand_bps),
     }))
 }
 
