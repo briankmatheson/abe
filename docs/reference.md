@@ -156,10 +156,14 @@ the caller (closing it to anyone else), records `abe_port` and
 
 `DELETE /id/<id>` closes the port in the fence, removes the nvmet
 export, removes any partition mapping holding the LV (`dmsetup remove`),
-then `lvremove`. Works on a base; its clones keep their data. Reply: the
-export reply with `message: "deleted <id>"` and the port it had.
+renames the LV `wipe-<id>` and answers. In the background abe then
+discards it (thin) or zeroes it in full (thick), one wipe at a time, and
+runs `lvremove` ([storage](storage.md#delete-a-volume)). Works on a base;
+its clones keep their data. Reply: the export reply with `message:
+"deleted <id>"` and the port it had.
 
 - 404 only when there is neither an export nor an LV.
+- 200 `deleted <id> (still wiping)` for a repeat while the wipe runs.
 
 `GET /id` from an address other than the volume's client is an implicit
 [claim](#claim): the epoch goes up, the holder is cleared, and the old
@@ -455,6 +459,15 @@ that comes from elsewhere is marked *inherited*.
 | Region | At most 1 GiB: from 0 on a raw volume, from 1 MiB inside partition 1 otherwise, 1 MiB clear of the end | — |
 | Smallest measured | 16 MiB region: raw volumes of 16 MiB, partitioned ones of 18 MiB | Smaller ones skip the check (`perf: null`). |
 | Afterwards | `blkdiscard` (thin) or `blkdiscard --zeroout` (thick) on the region | `perf.trimmed: false` if that failed. |
+
+### Delete
+
+| Limit | Value | When reached |
+|---|---|---|
+| Wipe | Whole LV: `blkdiscard` (thin), `blkdiscard --zeroout` (thick), at `ionice -c 2 -n 7` | Thick: as long as writing the volume; the space is used until then. |
+| Wipes at once | One | Others wait their turn. |
+| Failed wipe | Thin: removed anyway. Thick: kept as `wipe-<id>` | Retried at the next start. |
+| Thick snapshots | Not wiped | Removed without the wipe. |
 
 ### IOPS arbiter
 

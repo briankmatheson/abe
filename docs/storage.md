@@ -234,10 +234,40 @@ curl $C -X DELETE "$ABE/id/VOLUME_ID"
 ```
 
 abe closes the port in the fence, removes the nvmet export, removes the
-partition mapping udev made for the GPT (it holds the LV open), and runs
-`lvremove`. Deleting something already gone is a 404 only when neither
-the export nor the LV exists. Disconnect initiators first: abe does not
-check whether anyone is still connected.
+partition mapping udev made for the GPT (it holds the LV open), and
+renames the LV `wipe-VOLUME_ID`. The reply comes now; the wipe runs in
+the background:
+
+- a thin volume is discarded (`blkdiscard`): its chunks go back to the
+  pool, and with `discards=passdown` the drive learns they are free;
+- a thick volume is zeroed in full (`blkdiscard --zeroout`), because its
+  extents go straight back to the VG and the next volume would get them.
+
+Then abe runs `lvremove`. Wipes run one at a time at the lowest
+best-effort I/O priority (`ionice -c 2 -n 7`), so live volumes come first;
+zeroing a thick volume takes as long as writing it (about 100 s for
+100 GiB at 1 GB/s). Until then its space still counts as used. The
+journal says `wipe-ID: zeroed N bytes in S s`, then `removed`.
+
+A `wipe-` LV is no longer a volume: it is not listed, not found by name,
+and not exported again. A restart in the middle starts the wipe again. If
+zeroing a thick volume fails, abe keeps the LV rather than hand its old
+data to a new volume (ERROR in the journal), and tries again at the next
+start. A failed discard on a thin volume only warns; the LV is removed.
+
+A volume with thick (non-thin) snapshots is removed without the wipe:
+zeroing it would copy every block into them. abe never makes those; its
+clones are thin.
+
+Deleting something already gone is a 404 only when neither the export
+nor the LV exists; while its wipe runs the reply is still 200 (`deleted
+ID (still wiping)`). Disconnect initiators first: abe does not check
+whether anyone is still connected.
+
+A thin pool should zero new chunks (`zero` on, LVM's default). With it
+off, a new volume reads whatever a deleted one left in a chunk until it
+writes there itself; abe logs an ERROR at startup and the fix is
+`sudo lvchange -Zy abe/pool`.
 
 ## Sharing the drive: IOPS ceilings
 
@@ -297,6 +327,10 @@ Every other limit is in the [reference](reference.md#limits).
   why. The volume is fine.
 - If the journal says `thin pool discards=ignore`, then run
   `sudo lvchange --discards passdown abe/pool`.
+- If the journal says `does not zero new chunks`, then run
+  `sudo lvchange -Zy abe/pool`.
+- A `wipe-ID` LV that stays: zeroing it failed (the journal says why).
+  Restart abe to try again, or wipe it and `sudo lvremove abe/wipe-ID`.
 - If a re-export logs `install thin-provisioning-tools`, then the thin
   pool did not activate at boot. Install the tools and check
   `journalctl -b | grep -i thin`.
