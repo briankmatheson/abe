@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.12.0
+
 - Bandwidth in the QoS arbiter: every volume is capped at 80% of the
   drive's measured bytes/s (`ABE_QOS_CEILING_PCT`, as for IOPS; set
   `ABE_QOS_MAX_BPS` to cap it lower) and, when the drive is contended,
