@@ -2,21 +2,21 @@
 
 ## 📦 Package Built
 
-**File:** `target/debian/abe-block-exporter_0.5.0-1_amd64.deb`  
+**File:** `target/debian/abe-block-exporter_VERSION-1_amd64.deb` (`make deb`)  
 **Package:** `abe-block-exporter` (the binary, unit and defaults keep the short name `abe`)  
-**Version:** 0.5.0-1
+**Version:** the one in `Cargo.toml`
 
 ## Security
 
 The API is HTTPS with mutual TLS (clients need a certificate signed by
 `ABE_TLS_CA`), and every nvmet port is fenced with nftables to the
-address that asked for it. See `README.md` (sections "TLS" and "Port
-fence") and `SECURITY_AUDIT.md`.
+address that asked for it. See `docs/network.md` ("The API listener and
+TLS", "The port fence") and `SECURITY_AUDIT.md`.
 
 ## Installation
 
 ```bash
-sudo dpkg -i target/debian/abe-block-exporter_0.5.0-1_amd64.deb
+sudo apt install ./target/debian/abe-block-exporter_*_amd64.deb
 ```
 
 ## Setup
@@ -35,8 +35,8 @@ Or use XDebbie VM with `dataDiskGib` set.
 
 Put the server certificate, its key and the client CA at
 `/etc/abe/{cert,key,ca}.pem` (or set `ABE_TLS_CERT` / `ABE_TLS_KEY` /
-`ABE_TLS_CA` in `/etc/default/abe`). `README.md`, section "TLS", has the
-openssl commands for a standalone CA. The API listens on
+`ABE_TLS_CA` in `/etc/default/abe`). `docs/getting-started.md`, "Make
+certificates", has the openssl commands for a standalone CA. The API listens on
 `10.222.222.0:2` (abe puts that address on `lo`), so only this box can
 reach it until `ABE_LISTEN` lists another address, for example
 `ABE_LISTEN=10.222.222.0:2,10.22.1.1:2`. If the host firewall filters
@@ -56,7 +56,7 @@ sudo systemctl status abe
 ### Create Volume
 
 ```bash
-# Configure creates a 10G volume (see README.md for ?bytes=, ?name=, ...)
+# Configure creates a 10G volume (see docs/reference.md for ?bytes=, ?name=, ...)
 CURL="curl --cacert ca.pem --cert client.pem --key client-key.pem"
 $CURL https://abe-server:2/configure
 ```
@@ -95,7 +95,7 @@ spec:
       vcpus: 2
       diskGib: 20
       dataDiskGib: 500  # 500GB data disk for volumes
-      image: debian-12-base
+      image: debian-13-base   # example image name
 ```
 
 Cloud-init userdata:
@@ -110,8 +110,8 @@ runcmd:
   - vgcreate abe /dev/vdb
   
   # Install ABE
-  - wget https://path/to/abe-block-exporter_0.5.0-1_amd64.deb
-  - dpkg -i abe-block-exporter_0.5.0-1_amd64.deb
+  - wget https://example.org/abe-block-exporter_VERSION-1_amd64.deb
+  - apt-get install -y ./abe-block-exporter_VERSION-1_amd64.deb
   
   # Start ABE
   - systemctl start abe
@@ -120,9 +120,10 @@ runcmd:
 ## Files Installed
 
 - `/usr/bin/abe` - Main binary
-- `/lib/systemd/system/abe.service` - Systemd service
-- `/etc/modules-load.d/abe.conf` - Kernel modules
-- `/usr/share/doc/abe/SECURITY_AUDIT.md` - Security documentation
+- `/usr/lib/systemd/system/abe.service` - Systemd service
+- `/etc/default/abe` - Settings, all commented out (a conffile)
+- `/etc/modules-load.d/abe.conf` - Kernel modules (written by postinst)
+- `/usr/share/doc/abe/` - `README.md`, `CHANGELOG.md`, `SECURITY_AUDIT.md`
 
 ## Kernel Modules
 

@@ -1,7 +1,8 @@
 # Reference
 
-Every setting, endpoint, tag, exit code and path in abe 0.8.0, checked
-against `src/main.rs` and `src/qos.rs`.
+Every setting, endpoint, tag, exit code and path in abe 0.11.0 plus the
+changes the changelog lists under Unreleased, checked against
+`src/main.rs` and `src/qos.rs` on 2026-12-01.
 
 The other pages explain how these fit together:
 [getting started](getting-started.md), [network](network.md),
@@ -53,18 +54,25 @@ as unset for the variables marked *empty = default*.
 | `ABE_FIO_BS` | `4k` | Block size (*empty = default*). |
 | `ABE_FIO_IODEPTH` | `1` | Writes in flight. `0` or junk means 1. |
 
-### IOPS arbiter
+### QoS arbiter (IOPS and bytes/s)
+
+Byte rates take `5M` or `5MB` (10^6), `5MiB` (2^20), `G`/`GiB` and `k`/`KiB`
+alike, or plain bytes. `0`, `off`, `max` or `none` mean no limit.
 
 | Variable | Default | Meaning |
 |---|---|---|
 | `ABE_IOPS_CAPACITY` | unset | The drive's IOPS. Unset: use the record, else measure. |
-| `ABE_QOS_RECORD` | `/var/lib/abe/drive.json` | Where the measured capacity is kept. Delete it to measure again. |
-| `ABE_QOS_MEASURE` | measure | `0` never measures; without a capacity nothing is shaped. |
-| `ABE_QOS_FIO_SECONDS` | `10` | Length of the measurement (after 2 s of warm-up). |
+| `ABE_BPS_CAPACITY` | unset | The drive's bytes/s, a byte rate. Unset: use the record, else measure. |
+| `ABE_QOS_RECORD` | `/var/lib/abe/drive.json` | Where the measured capacities are kept. Delete it to measure again. |
+| `ABE_QOS_MEASURE` | measure | `0` never measures; a dimension with no capacity is not shared out. |
+| `ABE_QOS_FIO_SECONDS` | `10` | Length of each of the two measurements (after 2 s of warm-up). |
 | `ABE_QOS_QUIET_PCT` | `2` | Measure only while I/O pressure (PSI `some avg60`) is under this. |
 | `ABE_QOS_RETRY_SECS` | `600` | How long to wait before trying to measure again. |
+| `ABE_QOS_GUARANTEE_IOPS` | `250` | The most IOPS one active export is guaranteed; lowered when many share the drive. |
+| `ABE_QOS_GUARANTEE_BPS` | `5M` | The same in bytes/s. |
+| `ABE_QOS_MAX_BPS` | unset (no cap) | A fixed bytes/s cap per export, below the 80%. It applies even while the drive's bytes/s is not known. |
 | `ABE_QOS_GUARANTEE_PCT` | `33` | Share of the drive the guarantees may add up to (capped at 100). |
-| `ABE_QOS_CEILING_PCT` | `80` | Most of the drive one export, and all of them together, may use (capped at 100). |
+| `ABE_QOS_CEILING_PCT` | `80` | Most of the drive one export, and all of them together, may use, in IOPS and in bytes/s (capped at 100). |
 | `ABE_QOS_INTERVAL_SECS` | `5` | How often the arbiter samples and recomputes. |
 
 ### LVM watchdog and tests
@@ -100,7 +108,7 @@ v4-mapped) is a 400: `fence needs an IPv4 client address`.
 | GET | [`/volumes`](#volumes) | List every volume |
 | GET | [`/utilization`](#utilization) | Pool or VG usage |
 | GET | [`/reexport`](#reexport) | Run the re-export pass now |
-| GET | [`/qos`](#qos), `/qos/<id>` | IOPS ceilings |
+| GET | [`/qos`](#qos), `/qos/<id>` | IOPS and bytes/s ceilings |
 | GET, POST | [`/claim/<id>`](#claim) | Read or take a volume's claim |
 | GET | [`/version`](#version) | Version and features |
 
@@ -175,7 +183,7 @@ client is cut off before the caller is admitted. With
 `GET /claim/<id>`: the claim as it stands.
 
 ```json
-{"epoch": 2, "holder": "eyrie-5", "vm": "VM_UUID",
+{"epoch": 2, "holder": "box-a", "vm": "VM_UUID",
  "since": "2026-11-28T10:00:00Z", "client": "10.22.5.1", "hostnqn": null}
 ```
 
@@ -269,6 +277,7 @@ left alone. Reply `{"id", "from", "bytes", "revalidated"}`.
 | `warning` | Set past 10 layers. |
 | `base`, `sealed`, `name` | From the tags. |
 | `client` | Who the fence lets in right now; the `abe_client` tag when nft cannot be asked. |
+| `epoch`, `holder` | The [claim](#claim): epoch (0 if never claimed) and holder (`null` if none). |
 
 ### /utilization
 
@@ -300,20 +309,29 @@ everything that is not exported. Reply:
 
 ### /qos
 
-`GET /qos`: `enabled` (false until the drive's capacity is known),
-`capacity_iops`, `capacity_source` (`ABE_IOPS_CAPACITY` or
-`measured <time>`), `total_ceiling_iops`, `contended`, and `volumes`, a
-map from id to `ceiling_iops`, `guarantee_iops`, `demand_iops`, `active`.
+`GET /qos`: `enabled` (false until the arbiter's first pass, a few
+seconds after startup; it does not wait for the drive's capacity),
+`capacity_iops`, `capacity_bps` (`null` while not known),
+`capacity_source` (`ABE_IOPS_CAPACITY, ABE_BPS_CAPACITY` or
+`measured <time>`), `total_ceiling_iops`, `total_ceiling_bps`,
+`contended`, and `volumes`, a map from id to the fields below plus
+`active`.
 
 `GET /qos/<id>`: `{"id", "enabled", "contended", "ceiling_iops",
-"guarantee_iops", "demand_iops"}`; the last three are `null` while the
-arbiter is off or has not seen the volume. Never a 404.
+"read_ceiling_iops", "write_ceiling_iops", "guarantee_iops",
+"demand_iops", "ceiling_bps", "read_ceiling_bps", "write_ceiling_bps",
+"guarantee_bps", "demand_bps"}`. All but the first three are `null`
+while the arbiter has not seen the volume. A ceiling or guarantee is
+`null` (unlimited) while that dimension is not shaped: its capacity is
+not known, and for bytes/s no `ABE_QOS_MAX_BPS` is set. The `read_` and
+`write_` ceilings split the ceiling for cgroup `io.max`
+([storage](storage.md#sharing-the-drive-ceilings)). Never a 404.
 
 abe never throttles anything itself. The initiator applies the ceiling.
 
 ### /version
 
-`GET /version`: `{"version": "0.8.0", "features": [...], "tls": true}`.
+`GET /version`: `{"version": "0.11.0", "features": [...], "tls": true}`.
 
 | Feature | Since | Meaning |
 |---|---|---|
@@ -408,7 +426,7 @@ after any exit (`Restart=always`, `RestartSec=5`).
 | `/etc/default/abe` | Settings (a conffile: upgrades keep your copy). |
 | `/etc/abe/cert.pem`, `key.pem`, `ca.pem` | TLS defaults. |
 | `/etc/modules-load.d/abe.conf` | Written by postinst: `nvmet`, `nvmet-tcp`. |
-| `/var/lib/abe/drive.json` | Measured drive IOPS (`StateDirectory=abe`). |
+| `/var/lib/abe/drive.json` | Measured drive IOPS and bytes/s (`StateDirectory=abe`). |
 | `/usr/share/doc/abe/` | `README.md`, `CHANGELOG.md`, `SECURITY_AUDIT.md`. |
 | `/dev/<vg>/<id>` | A volume's LV. |
 | `/sys/kernel/config/nvmet/subsystems/<id>` | Its nvmet subsystem; namespace 1 is the LV. |
@@ -469,15 +487,18 @@ that comes from elsewhere is marked *inherited*.
 | Failed wipe | Thin: removed anyway. Thick: kept as `wipe-<id>` | Retried at the next start. |
 | Thick snapshots | Not wiped | Removed without the wipe. |
 
-### IOPS arbiter
+### QoS arbiter
+
+Each dimension, IOPS and bytes/s, is shared the same way.
 
 | Limit | Value |
 |---|---|
-| Drive capacity C | `ABE_IOPS_CAPACITY`, else measured once: 4k random writes, depth 32, 4 jobs, 10 s after 2 s, on a 4 GiB scratch LV `abe-qos-probe` |
+| Drive capacity C | `ABE_IOPS_CAPACITY` and `ABE_BPS_CAPACITY`, else measured once on a 4 GiB scratch LV `abe-qos-probe`: IOPS with 4k random writes, depth 32, 4 jobs; bytes/s with 1M sequential writes, depth 16; 10 s each after 2 s of warm-up |
 | Quiet drive to measure | PSI `some avg60` under 2% |
 | All exports together (T) | 80% of C |
-| One export | 80% of C |
-| Guarantee | `min(T / n / 2, C × 33% / n)`, n the active exports |
+| One export | 80% of C; bytes/s also at most `ABE_QOS_MAX_BPS` if set |
+| Guarantee | `min(G, T / n / 2, C × 33% / n)`, G 250 IOPS or 5 MB/s, n the active exports |
+| Read/write split | Each direction gets what it did × 1.25, the rest half and half, never under the guarantee |
 | Shaping starts | Demand over 90% of T |
 | Headroom for a busy export | Demand × 1.25 |
 | Active | Any I/O in the last 12 samples (60 s at 5 s) |
@@ -497,7 +518,8 @@ that comes from elsewhere is marked *inherited*.
 ### Not in abe
 
 - No disk encryption. abe exports plain LVs.
-- No bandwidth caps, only IOPS ceilings, applied by the initiator.
+- No throttling in abe: the IOPS and bytes/s ceilings are applied by the
+  initiator.
 - No NVMe/TCP queue settings on the target. The initiator picks them
   (`nvme connect --nr-io-queues`; kernel default depth 128, *inherited*).
 - No metrics endpoint. `/utilization`, `/volumes` and `/qos` are the

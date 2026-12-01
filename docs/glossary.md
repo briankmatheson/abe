@@ -10,7 +10,7 @@ settings, the tags, the reply fields and the log lines.
 them over NVMe/TCP. Package `abe-block-exporter`. [Getting started](getting-started.md)
 
 **active (export)**: an export that did any I/O in the last 12 samples
-(60 s). Only active exports get a guarantee. [Storage](storage.md#sharing-the-drive-iops-ceilings)
+(60 s). Only active exports get a guarantee. [Storage](storage.md#sharing-the-drive-ceilings)
 
 **advertise address**: `ABE_ADVERTISE`, the address replies tell
 initiators to connect to (`traddr`). [Network](network.md#nvmet-listen-and-advertise-addresses)
@@ -27,11 +27,12 @@ image, filled once and cloned many times. [Storage](storage.md#bases-and-clones)
 **CA (client CA)**: the certificate bundle in `ABE_TLS_CA`; a client
 certificate must chain to it. [Network](network.md#the-api-listener-and-tls)
 
-**capacity**: the drive's IOPS, `ABE_IOPS_CAPACITY` or measured once and
-kept in `/var/lib/abe/drive.json`. [Storage](storage.md#sharing-the-drive-iops-ceilings)
+**capacity**: the drive's IOPS and bytes/s, `ABE_IOPS_CAPACITY` and
+`ABE_BPS_CAPACITY`, or measured once and
+kept in `/var/lib/abe/drive.json`. [Storage](storage.md#sharing-the-drive-ceilings)
 
-**ceiling**: the most IOPS an export may use right now, from the IOPS
-arbiter. [Reference](reference.md#qos)
+**ceiling**: the most IOPS, and the most bytes/s, an export may use right
+now, from the QoS arbiter. [Reference](reference.md#qos)
 
 **certificate (client)**: what lets a caller into the API. Holding one
 from the CA is the right to create and delete volumes.
@@ -60,7 +61,7 @@ ceilings are being shaped. [Reference](reference.md#qos)
 `/sys/class/nvme`. States include `live` and `connecting`.
 [Storage](storage.md#the-lvm-watchdog)
 
-**demand**: an export's IOPS over the last interval, from
+**demand**: an export's IOPS and bytes/s over the last interval, from
 `/sys/block/dm-N/stat`. [Reference](reference.md#qos)
 
 **device_uuid**: the namespace UUID abe sets to the volume id, which
@@ -85,8 +86,8 @@ connection is reset. [Network](network.md#the-port-fence)
 **fio check**: the 8-second write test on each new volume; its result is
 `perf`. [Storage](storage.md#the-fio-check)
 
-**guarantee**: the IOPS every active export gets however busy the others
-are. [Storage](storage.md#sharing-the-drive-iops-ceilings)
+**guarantee**: the IOPS and bytes/s every active export gets however busy
+the others are. [Storage](storage.md#sharing-the-drive-ceilings)
 
 **handover**: a change of a volume's holder: record the claim, close the
 port, cut, admit the new client. [Network](network.md#claims-one-holder-at-a-time)
@@ -106,8 +107,8 @@ LV name, the NQN and, dashed, the namespace UUID. [Reference](reference.md#the-e
 **initiator**: the box that connects to an export with `nvme connect`.
 [Compute](compute.md)
 
-**IOPS arbiter**: the part of abe that computes a ceiling and a
-guarantee for every export every 5 s. [Storage](storage.md#sharing-the-drive-iops-ceilings)
+**IOPS arbiter**: the QoS arbiter's old name, from before it shared
+bytes/s too. [Storage](storage.md#sharing-the-drive-ceilings)
 
 **knock**: a connection attempt to an exported port from an address the
 fence does not admit there; counted in the nft set `knocks`, and an
@@ -164,11 +165,15 @@ allowed is reset. [Network](network.md#the-port-fence)
 **provisioned bytes**: the sizes promised to thin volumes, which may
 exceed the pool. [Storage](storage.md#the-volume-group-and-thin-pool)
 
+**QoS arbiter**: the part of abe that computes the ceilings and
+guarantees, in IOPS and bytes/s, for every export every 5 s.
+[Storage](storage.md#sharing-the-drive-ceilings)
+
 **raw**: a volume with no partition table, `?raw=true`. Bases are raw.
 [Storage](storage.md#make-a-volume)
 
 **record (drive record)**: `/var/lib/abe/drive.json`, the measured
-capacity. [Storage](storage.md#sharing-the-drive-iops-ceilings)
+capacity. [Storage](storage.md#sharing-the-drive-ceilings)
 
 **re-export pass**: the step that rebuilds the fence and exports every
 volume that is not exported. [Storage](storage.md#re-export-at-startup)
@@ -279,8 +284,9 @@ which deletes nothing. [Compute](compute.md#attach-a-disk-by-hand)
 **list**: `GET /volumes`, every volume with its port, client and tags.
 [Reference](reference.md#volumes)
 
-**measure**: run fio once on a scratch LV to learn the drive's IOPS.
-[Storage](storage.md#sharing-the-drive-iops-ceilings)
+**measure**: run fio once on a scratch LV to learn the drive's IOPS and
+bytes/s.
+[Storage](storage.md#sharing-the-drive-ceilings)
 
 **move (a consumer)**: claim a volume from another box (or call `GET /id`
 there) so the fence opens there and the old box is cut. Moving data between abes does not exist yet.
@@ -309,7 +315,7 @@ part of every re-export pass. [Network](network.md#rebuilding-it)
 [Storage](storage.md#bases-and-clones)
 
 **shape**: hand out ceilings below the per-export maximum because demand
-is high. [Storage](storage.md#sharing-the-drive-iops-ceilings)
+is high. [Storage](storage.md#sharing-the-drive-ceilings)
 
 **trim**: discard (thin) or zero (thick) the fio region after the check.
 [Storage](storage.md#the-fio-check)

@@ -88,9 +88,11 @@ whose nodes are xdebbie VMs, a PVC is an xdebbie volume, hot-plugged
 into the worker VM as a virtio disk; PVC expansion goes through
 xdebbie's `POST /v1/volumes/{id}/grow` to abe's `GET /grow/<id>`.
 
-abe-csi also enforces the [IOPS ceilings](storage.md#sharing-the-drive-iops-ceilings):
-it reads `GET /qos/<id>` and writes the ceiling to the pod's cgroup
-`io.max`. abe itself never throttles.
+abe-csi also enforces the [IOPS ceilings](storage.md#sharing-the-drive-ceilings):
+it reads them through xdebbied (`GET /v1/qos`, abe's `/qos` passed on)
+and writes each volume's `ceiling_iops` to `io.max` of the node's
+`kubepods.slice` cgroup, as both the read and the write limit. It does
+not apply the bytes/s ceilings yet. abe itself never throttles.
 
 abe-csi's own settings are in its repository; abe needs nothing special
 for it.
@@ -121,7 +123,7 @@ What does **not** exist yet:
   seal, grow, export and delete, but not relocate. A volume lives on the
   abe that made it until it is deleted. Specs for a cold move and a live
   move are drafts in xdebbie's `specs/` (`abe-disk-move-spec.md`,
-  `abe-live-move.md`); nothing of them is in abe 0.8.0.
+  `abe-live-move.md`); nothing of them is in abe yet.
 - **Live migration of an abe-backed VM.** xdebbie refuses it:
   `live migration of abe-backed VMs is not supported yet`. A stopped VM
   can start on another box, which reattaches its disks as above.

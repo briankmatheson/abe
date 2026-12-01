@@ -110,10 +110,12 @@ call came from**: the TLS peer of the `/configure`, `GET /id` or
 `/clone` that exported it. It is never a parameter. To reach a volume you
 need a certificate *and* that source address.
 
-abe owns one nftables table, `inet abe`, with two sets:
+abe owns one nftables table, `inet abe`, with three sets:
 
 - `ports`: every exported port.
 - `allowed`: `client ip . port` pairs.
+- `knocks`: who tried a port fenced to someone else
+  ([knocks](#knocks-who-keeps-trying)).
 
 Its input chain (priority `filter - 10`) accepts a packet whose source
 and port are in `allowed`. Any other packet of a connection *to* a port in
@@ -188,7 +190,7 @@ the one host NQN nvmet admits. It is kept in LVM tags (`abe_epoch`,
 `abe_holder`, `abe_vm`, `abe_since`, `abe_client`, `abe_hostnqn`), so it
 survives restarts and reboots. A volume nobody claimed is at epoch 0.
 
-`POST /claim/<id>` with `{"holder": "eyrie-5", "vm": "VM_UUID",
+`POST /claim/<id>` with `{"holder": "box-a", "vm": "VM_UUID",
 "expect_epoch": N}` is a compare-and-set under abe's one lock: if `N` is
 the epoch now, the caller gets epoch `N+1` and the port; otherwise the
 answer is 409 with the claim as it stands. Of two boxes that both saw
