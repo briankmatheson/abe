@@ -269,28 +269,41 @@ off, a new volume reads whatever a deleted one left in a chunk until it
 writes there itself; abe logs an ERROR at startup and the fix is
 `sudo lvchange -Zy abe/pool`.
 
-## Sharing the drive: IOPS ceilings
+## Sharing the drive: ceilings
 
 abe's volumes share the drive with whatever else the box runs. Every 5 s
-abe reads each export's I/O counters and gives it a ceiling:
+abe reads each export's I/O counters and gives it a ceiling in IOPS and
+one in bytes/s. Both are worked out the same way:
 
 - all exports together at most 80% of the drive;
-- one export at most 80%, so it can burst while the others are quiet;
-- every active export guaranteed `min(T / n / 2, 33% of the drive / n)`,
-  with T the 80% total and n the active exports;
+- one export at most 80%, so it can burst while the others are quiet
+  (for bytes/s, `ABE_QOS_MAX_BPS` can cap it lower; unset by default);
+- every active export guaranteed `min(G, T / n / 2, 33% of the drive / n)`,
+  with G 250 IOPS or 5 MB/s (`ABE_QOS_GUARANTEE_IOPS`,
+  `ABE_QOS_GUARANTEE_BPS`), T the 80% total and n the active exports;
 - below 90% of T nothing is shaped.
 
-abe never throttles anything itself. It publishes the ceilings at
-`GET /qos` and `GET /qos/<id>`, and the initiator applies them (abe-csi
-writes them to cgroup `io.max`).
+cgroup `io.max` limits reads and writes apart, so each ceiling is also
+split into a read and a write ceiling: each direction gets what it did
+plus 25%, the rest goes half and half, and neither gets less than the
+guarantee.
 
-The arbiter needs the drive's IOPS. Set `ABE_IOPS_CAPACITY`, or let abe
-measure once: 10 s of fio (4k random writes, depth 32, 4 jobs) on a 4 GiB
-scratch LV `abe-qos-probe`, only while the drive is quiet (I/O pressure
-under 2% over the last minute), retried every 10 minutes. The result is
-kept in `/var/lib/abe/drive.json`; delete it to measure again.
-`ABE_QOS_MEASURE=0` never measures, and without a capacity nothing is
-shaped.
+abe never throttles anything itself. It publishes the ceilings at
+`GET /qos` and `GET /qos/<id>`, and the initiator applies them.
+
+The arbiter needs the drive's IOPS and bytes/s. Set `ABE_IOPS_CAPACITY`
+and `ABE_BPS_CAPACITY`, or let abe measure once on a 4 GiB scratch LV
+`abe-qos-probe`: 10 s of 4k random writes (depth 32, 4 jobs) for IOPS,
+then 10 s of 1M sequential writes (depth 16) for bytes/s. It measures
+only while the drive is quiet (I/O pressure under 2% over the last
+minute) and tries again every 10 minutes. The result is kept in
+`/var/lib/abe/drive.json`; delete it to measure again.
+`ABE_QOS_MEASURE=0` never measures. While a capacity is not known, that
+dimension is not shaped (only `ABE_QOS_MAX_BPS`, if set, applies).
+
+A `drive.json` recorded by an older abe has IOPS but no bytes/s, so
+bytes/s is not shaped until you set `ABE_BPS_CAPACITY` or delete the
+record to measure again. abe logs a warning at startup when that is so.
 
 ## The LVM watchdog
 

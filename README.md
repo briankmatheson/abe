@@ -55,7 +55,7 @@ storage, compute, reference, and a glossary of every noun and verb in abe.
 
 ## Status
 
-In daily use on a two-box home lab. IPv4 only for now. Moving a volume
+In daily use in a home lab of a few boxes. IPv4 only for now. Moving a volume
 live between boxes is specced, not built.
 
 ## Licence

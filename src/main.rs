@@ -4155,8 +4155,9 @@ async fn main() {
     // each, at most every ABE_KNOCK_QUIET_SECS per address and port.
     tokio::spawn(knock_watch());
 
-    // The IOPS arbiter: shares the drive between the exports (off without
-    // ABE_IOPS_CAPACITY); initiators read their ceilings from /qos/<id>.
+    // The QoS arbiter: shares the drive's IOPS and bytes/s between the
+    // exports (measuring the drive on the first run unless ABE_*_CAPACITY
+    // say what it does); initiators read their ceilings from /qos/<id>.
     qos::spawn(nvmet_path(), measure_drive);
 
     let app = Router::new()

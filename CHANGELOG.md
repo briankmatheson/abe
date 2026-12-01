@@ -33,6 +33,17 @@
   (`lvchange -Zy`). `warn_if_discards_ignored` became
   `warn_thin_pool_settings`.
 
+- Docs checked against the code (2026-12-01): the reference, storage page
+  and glossary cover the bytes/s ceilings, the new `/qos` fields and
+  `ABE_BPS_CAPACITY`, `ABE_QOS_GUARANTEE_BPS`, `ABE_QOS_MAX_BPS`;
+  `/volumes` lists `epoch` and `holder`; the fence has three nft sets
+  (`knocks` too); version strings say 0.11.0, not 0.8.0. abe-csi applies
+  only the IOPS ceilings so far, and compute.md says so.
+  `/etc/default/abe` lists every setting abe reads, with its default
+  (`ABE_VOL_SIZE`, `ABE_FIO_*`, `ABE_KNOCK_*` and `ABE_NVME_CLASS_PATH`
+  were missing). `PACKAGE_README.md` no longer points at README sections
+  that moved to `docs/`.
+
 ## 0.11.0
 
 The API listens on `10.222.222.0:2` by default, `ABE_LISTEN` takes a list,

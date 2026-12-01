@@ -4,7 +4,20 @@
 #ABE_VG=abe
 
 # Thin pool inside ABE_VG. When set, volumes are thin LVs (lvcreate -V ... -T).
+# Bases and clones need it.
 #ABE_THIN_POOL=
+
+# Size of a volume made without ?size= or ?bytes= (default: 10G), as
+# lvcreate -L takes it.
+#ABE_VOL_SIZE=10G
+
+# fio on each new volume from /configure: ABE_FIO_SECONDS measured (0 turns
+# the check off) after ABE_FIO_RAMP seconds of warm-up, ABE_FIO_BS blocks,
+# ABE_FIO_IODEPTH writes in flight. With it on a create takes 8 s or more.
+#ABE_FIO_SECONDS=5
+#ABE_FIO_RAMP=3
+#ABE_FIO_BS=4k
+#ABE_FIO_IODEPTH=1
 
 # Address nvmet listens on (default: 0.0.0.0, every interface). On a
 # multi-homed host bind this and ABE_LISTEN to one private address (e.g. a
@@ -25,8 +38,8 @@
 # The API is served over mutual TLS: abe presents ABE_TLS_CERT/KEY and only
 # accepts clients whose certificate chains to ABE_TLS_CA. ABE_TLS=off serves
 # plain HTTP with no authentication (warned about at every start; for the
-# unprivileged test harness and experiments only). See README "TLS" for
-# making a CA and certificates with openssl.
+# unprivileged test harness and experiments only). docs/getting-started.md,
+# "Make certificates", has the openssl commands for a CA and certificates.
 #ABE_TLS=on
 #ABE_TLS_CERT=/etc/abe/cert.pem
 #ABE_TLS_KEY=/etc/abe/key.pem
@@ -49,6 +62,15 @@
 # to everyone until the claim is retried.
 #ABE_FENCE_CUT_SECS=10
 
+# Knocks: an address that keeps trying a port fenced to someone else is
+# logged at ERROR. Every ABE_KNOCK_SECS (default 60; 0 turns it off) abe
+# reads the fence's counters; ABE_KNOCK_MIN (default 3) attempts since the
+# last read make a knocker; each address and port is reported at most
+# every ABE_KNOCK_QUIET_SECS (default 600).
+#ABE_KNOCK_SECS=60
+#ABE_KNOCK_MIN=3
+#ABE_KNOCK_QUIET_SECS=600
+
 # nvmet TCP port range for exports (defaults: 23000-23999). Each export takes
 # the lowest free port; /configure answers 503 when the range is full.
 #ABE_PORT_MIN=23000
@@ -68,17 +90,21 @@
 # capped 5 seconds under the kernel's NVMe io_timeout.
 #ABE_LVM_ALARM=10
 
-# QoS arbiter, in IOPS and bytes/s. Every export gets a ceiling (GET /qos/<id>,
-# enforced by abe-csi with cgroup io.max): guaranteed the smallest of
-# ABE_QOS_GUARANTEE_IOPS / ABE_QOS_GUARANTEE_BPS, half its fair share and its
-# part of ABE_QOS_GUARANTEE_PCT of the drive, at most ABE_QOS_CEILING_PCT of
-# it (in bytes/s: 80% of the measured rate; ABE_QOS_MAX_BPS, unset by
-# default, can cap it lower), all of them together at most that too. The drive's IOPS and bytes/s: ABE_IOPS_CAPACITY / ABE_BPS_CAPACITY,
-# else measured once (10 s of fio each on a scratch LV, only while I/O
-# pressure is under ABE_QOS_QUIET_PCT, retried every ABE_QOS_RETRY_SECS) and
-# kept in ABE_QOS_RECORD; delete the record to measure again,
-# ABE_QOS_MEASURE=0 to never measure. Byte rates take 200M (10^6), 200MiB,
-# plain bytes, or 0/max for no limit.
+# QoS arbiter, in IOPS and bytes/s. Every export gets a ceiling in each
+# (GET /qos/<id>; the initiator applies it, e.g. with cgroup io.max).
+# - Ceiling: at most ABE_QOS_CEILING_PCT of the drive (80%) per export, and
+#   all exports together at most that too. For bytes/s ABE_QOS_MAX_BPS
+#   (unset by default) can cap an export lower.
+# - Guarantee: the smallest of ABE_QOS_GUARANTEE_IOPS / ABE_QOS_GUARANTEE_BPS,
+#   half its fair share, and its part of ABE_QOS_GUARANTEE_PCT of the drive.
+# - The drive's IOPS and bytes/s: ABE_IOPS_CAPACITY / ABE_BPS_CAPACITY, else
+#   measured once (10 s of fio each on a scratch LV, only while I/O pressure
+#   is under ABE_QOS_QUIET_PCT percent, retried every ABE_QOS_RETRY_SECS) and
+#   kept in ABE_QOS_RECORD. Delete the record to measure again;
+#   ABE_QOS_MEASURE=0 never measures. While a capacity is not known that
+#   dimension is not shaped.
+# Byte rates take 200M (10^6), 200MiB (2^20), plain bytes, or 0/max for no
+# limit.
 #ABE_IOPS_CAPACITY=
 #ABE_BPS_CAPACITY=
 #ABE_QOS_RECORD=/var/lib/abe/drive.json
@@ -93,5 +119,7 @@
 #ABE_QOS_CEILING_PCT=80
 #ABE_QOS_INTERVAL_SECS=5
 
-# nvmet configfs root (default: /sys/kernel/config/nvmet). For tests only.
+# nvmet configfs root (default: /sys/kernel/config/nvmet) and where the
+# kernel lists NVMe controllers (default: /sys/class/nvme). For tests only.
 #ABE_NVMET_PATH=/sys/kernel/config/nvmet
+#ABE_NVME_CLASS_PATH=/sys/class/nvme

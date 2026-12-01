@@ -6,7 +6,7 @@
 #   make e2e             sudo tests/e2e.sh (needs a thin pool, fio, nvme-cli)
 #   make deb             target/debian/abe-block-exporter_<ver>-1_<arch>.deb (needs cargo-deb)
 #   make install         install that .deb on this box
-#   make deploy HOSTS="timesink gram"   scp + install the .deb on remote boxes
+#   make deploy HOSTS="host-a host-b"   scp + install the .deb on remote boxes
 #   make tag             git tag v<ver> from Cargo.toml (annotated)
 #   make push            git push --follow-tags
 #
@@ -74,7 +74,7 @@ install: $(DEB)
 	sudo apt install -y --reinstall -o Dpkg::Options::=--force-confold ./$(DEB) && sudo systemctl restart abe
 	@$(VERIFY)
 
-# make deploy HOSTS="timesink gram"  (ssh as $(SSH_USER); sudo must work there)
+# make deploy HOSTS="host-a host-b"  (ssh as $(SSH_USER); sudo must work there)
 deploy: $(DEB)
 	@test -n "$(HOSTS)" || { echo "usage: make deploy HOSTS=\"box1 box2\""; exit 1; }
 	@for h in $(HOSTS); do \

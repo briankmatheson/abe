@@ -27,7 +27,7 @@ Build the `.deb` from a checkout and install it:
 
 ```
 make deb
-sudo apt install ./target/debian/abe-block-exporter_0.8.0-1_amd64.deb
+sudo apt install ./target/debian/abe-block-exporter_*_amd64.deb
 ```
 
 The package is called `abe-block-exporter` because Debian already has a
@@ -151,7 +151,7 @@ curl --cacert ca.pem --cert client.pem --key client-key.pem https://192.168.10.5
 ```
 
 ```
-{"version":"0.8.0","features":["reexport","ports","name","trim","tls","fence","grow","base","clone"],"tls":true}
+{"version":"0.11.0","features":["reexport","ports","name","trim","tls","fence","grow","claim","base","clone"],"tls":true}
 ```
 
 Make a 1 GiB volume. abe partitions it, exports it, then spends 8
