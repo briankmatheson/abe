@@ -16,9 +16,11 @@
 //!   guarantees together never pass `ABE_QOS_GUARANTEE_PCT` (33) of C:
 //!   `g = min(G, T / n / 2, C * 33% / n)`, n the active volumes, T the
 //!   total below.
-//! - **per-volume ceiling** at most `ABE_QOS_CEILING_PCT` (80) of C, and in
-//!   bytes/s never above `ABE_QOS_MAX_BPS` (200 MB/s), so one volume can
-//!   burst to most of the drive while the others are quiet.
+//! - **per-volume ceiling** at most `ABE_QOS_CEILING_PCT` (80) of C -- in
+//!   bytes/s too: 80% of the measured line rate (the user, 2026-12-01), not
+//!   a fixed figure -- so one volume can burst to most of the drive while
+//!   the others are quiet. `ABE_QOS_MAX_BPS` (unset: none) can cap bytes/s
+//!   lower still.
 //! - **total**: the volumes together get at most T = 80% of C. While their
 //!   demand is under 90% of T nothing is shaped (every ceiling is the
 //!   per-volume maximum); past that the ceilings are water-filled: each
@@ -46,7 +48,7 @@
 //! 10 min). Delete the record to measure again; `ABE_QOS_MEASURE=0` never
 //! measures. A record from before bandwidth was measured has no bytes/s:
 //! set `ABE_BPS_CAPACITY` or delete it. While a capacity is unknown that
-//! dimension is not shared out: volumes get only `ABE_QOS_MAX_BPS`.
+//! dimension is not shaped (only `ABE_QOS_MAX_BPS`, if set, applies).
 
 use log::{info, warn};
 use serde::Serialize;
@@ -160,7 +162,7 @@ impl Params {
                 guarantee: env_bytes("ABE_QOS_GUARANTEE_BPS", 5e6),
                 guarantee_pct,
                 ceiling_pct,
-                cap: env_bytes("ABE_QOS_MAX_BPS", 200e6),
+                cap: env_bytes("ABE_QOS_MAX_BPS", f64::INFINITY),
             },
         }
     }
@@ -539,8 +541,8 @@ async fn capacity(measure: fn() -> std::io::Result<Measured>) -> Option<Caps> {
     if let Some(r) = load_record() {
         if r.capacity_bps.is_none() && env_bps.is_none() {
             warn!(
-                "qos: {} has no bandwidth (recorded before abe measured it): volumes get only \
-                 ABE_QOS_MAX_BPS; set ABE_BPS_CAPACITY or delete the record to measure again",
+                "qos: {} has no bandwidth (recorded before abe measured it): bytes/s is not \
+                 shaped; set ABE_BPS_CAPACITY or delete the record to measure again",
                 record_path()
             );
         }
@@ -599,9 +601,9 @@ async fn capacity(measure: fn() -> std::io::Result<Measured>) -> Option<Caps> {
     }
 }
 
-/// Start the arbiter. It shapes at once with the fixed per-volume cap
-/// (ABE_QOS_MAX_BPS) and shares the drive out as soon as its capacity is
-/// known (measuring it on the first run).
+/// Start the arbiter. It shares the drive out as soon as its capacity is
+/// known (measuring it on the first run); until then only ABE_QOS_MAX_BPS,
+/// if set, caps a volume.
 pub fn spawn(nvmet: String, measure: fn() -> std::io::Result<Measured>) {
     tokio::spawn(async move {
         if let Some(c) = capacity(measure).await {
@@ -635,14 +637,21 @@ async fn run(nvmet: String) {
         let p = Params::with_capacity(c.iops, c.bps);
         if seen != Some((c.iops, c.bps)) {
             info!(
-                "qos: drive {} and {} ({}); volumes together at most {}%, each at most {}% and {}, \
+                "qos: drive {} and {} ({}); volumes together at most {}%, each at most {}%{}, \
                  guarantee {} IOPS and {} each, together at most {}%; every {secs}s",
                 fmt_cap(c.iops, "IOPS", 1.0),
                 fmt_cap(c.bps, "MB/s", 1e6),
-                if c.source.is_empty() { "capacity not known yet" } else { &c.source },
+                if c.source.is_empty() {
+                    "capacity not known yet"
+                } else {
+                    &c.source
+                },
                 p.iops.ceiling_pct,
                 p.iops.ceiling_pct,
-                fmt_cap(Some(p.bps.cap).filter(|x| x.is_finite()), "MB/s", 1e6),
+                Some(p.bps.cap)
+                    .filter(|x| x.is_finite())
+                    .map(|c| format!(" and {}", fmt_cap(Some(c), "MB/s", 1e6)))
+                    .unwrap_or_default(),
                 p.iops.guarantee,
                 fmt_cap(Some(p.bps.guarantee).filter(|x| x.is_finite()), "MB/s", 1e6),
                 p.iops.guarantee_pct
@@ -811,7 +820,8 @@ mod tests {
 
     const MB: f64 = 1e6;
 
-    /// A 2 GB/s drive, the defaults: 200 MB/s per volume, 5 MB/s floor.
+    /// A 2 GB/s drive, the defaults: 80% of it (1600 MB/s) per volume, no
+    /// fixed cap, 5 MB/s floor.
     fn pb() -> Params {
         Params {
             iops: Dim {
@@ -821,7 +831,7 @@ mod tests {
             bps: Dim {
                 capacity: Some(2000.0 * MB),
                 guarantee: 5.0 * MB,
-                cap: 200.0 * MB,
+                cap: f64::INFINITY,
                 ..dim(0.0)
             },
         }
@@ -850,21 +860,31 @@ mod tests {
     }
 
     #[test]
-    fn one_volume_is_capped_at_200_mb_s_even_on_a_quiet_drive() {
+    fn one_volume_is_capped_at_80_percent_of_the_measured_rate() {
         let (l, a) = bw(&[("a", 0.0, 500.0), ("b", 1.0, 1.0)]);
         let (r, contended) = allocate(&pb(), &l, &a);
         assert!(!contended);
         assert!(
-            r.values().all(|x| x.ceiling_bps == Some(200_000_000)),
+            r.values().all(|x| x.ceiling_bps == Some(1_600_000_000)),
             "{r:?}"
         );
         assert_eq!(r["a"].guarantee_bps, Some(5_000_000));
     }
 
     #[test]
-    fn bandwidth_cap_applies_without_a_known_capacity() {
+    fn no_bandwidth_cap_until_the_rate_is_known() {
         let mut q = pb();
         q.bps.capacity = None;
+        let (l, a) = bw(&[("a", 0.0, 500.0)]);
+        let r = allocate(&q, &l, &a).0;
+        assert_eq!(r["a"].ceiling_bps, None, "{r:?}");
+    }
+
+    #[test]
+    fn abe_qos_max_bps_still_caps_without_a_known_rate() {
+        let mut q = pb();
+        q.bps.capacity = None;
+        q.bps.cap = 200.0 * MB;
         let (l, a) = bw(&[("a", 0.0, 500.0)]);
         let r = allocate(&q, &l, &a).0;
         assert_eq!(r["a"].ceiling_bps, Some(200_000_000));
@@ -888,7 +908,7 @@ mod tests {
         assert!(sum <= 1_600_000_000 + 13, "sum {sum}");
         for x in r.values() {
             assert!(x.ceiling_bps.unwrap() >= 5_000_000, "{x:?}");
-            assert!(x.ceiling_bps.unwrap() <= 200_000_000, "{x:?}");
+            assert!(x.ceiling_bps.unwrap() <= 1_600_000_000, "{x:?}");
             assert!(x.read_ceiling_bps.unwrap() >= 5_000_000, "{x:?}");
             assert!(x.write_ceiling_bps.unwrap() >= 5_000_000, "{x:?}");
         }

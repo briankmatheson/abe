@@ -2,15 +2,16 @@
 
 ## Unreleased
 
-- Bandwidth in the QoS arbiter: every volume is capped at
-  `ABE_QOS_MAX_BPS` (default 200 MB/s) and, when the drive is contended,
+- Bandwidth in the QoS arbiter: every volume is capped at 80% of the
+  drive's measured bytes/s (`ABE_QOS_CEILING_PCT`, as for IOPS; set
+  `ABE_QOS_MAX_BPS` to cap it lower) and, when the drive is contended,
   guaranteed `ABE_QOS_GUARANTEE_BPS` (default 5 MB/s, lowered like the IOPS
   guarantee when many volumes share a slow drive). Bandwidth is shared out
   like IOPS once the drive's bytes/s is known: `ABE_BPS_CAPACITY`, or
   measured on the first run (10 s of 1M sequential writes after the IOPS
-  run). A `drive.json` recorded by an older abe has no bandwidth: the cap
-  still applies, but set `ABE_BPS_CAPACITY` or delete the record to get the
-  floor.
+  run). A `drive.json` recorded by an older abe has no bandwidth, so
+  bytes/s is not shaped until you set `ABE_BPS_CAPACITY` or delete the
+  record to measure again.
 - `/qos/<id>` adds `ceiling_bps`, `guarantee_bps`, `demand_bps` and the
   read/write split of both ceilings (`read_ceiling_iops`,
   `write_ceiling_iops`, `read_ceiling_bps`, `write_ceiling_bps`) for
@@ -19,7 +20,7 @@
   `null`; `ceiling_iops` is now `null` (not absent) while the IOPS capacity
   is unknown.
 - The arbiter starts at once instead of waiting for the measurement, so
-  the bandwidth cap holds from startup.
+  an `ABE_QOS_MAX_BPS` cap holds from startup.
 
 - Deleting a volume wipes its data. The DELETE renames the LV
   `wipe-<id>` and answers at once; in the background abe discards a thin
