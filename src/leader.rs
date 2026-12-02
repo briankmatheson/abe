@@ -452,13 +452,13 @@ pub async fn guard(req: Request, next: Next) -> Response {
     };
     match admit(store, m, req).await {
         Ok(req) => next.run(req).await,
-        Err(r) => r,
+        Err(r) => r.into_response(),
     }
 }
 
 /// The request again (its body read and put back) if `mode` lets it
-/// through, else the refusal.
-pub async fn admit(store: &Store, mode: Mode, req: Request) -> Result<Request, Response> {
+/// through, else why not.
+pub async fn admit(store: &Store, mode: Mode, req: Request) -> Result<Request, Refusal> {
     if mode == Mode::None
         || (req.uri().path() == "/leader" && req.method() == axum::http::Method::POST)
     {
@@ -467,7 +467,7 @@ pub async fn admit(store: &Store, mode: Mode, req: Request) -> Result<Request, R
     let (parts, body) = req.into_parts();
     let bytes = axum::body::to_bytes(body, MAX_BODY)
         .await
-        .map_err(|e| Refusal::bad(format!("body: {e}")).into_response())?;
+        .map_err(|e| Refusal::bad(format!("body: {e}")))?;
     let req = Request::from_parts(parts, Body::from(bytes.clone()));
     let pq = path_q(&req);
     let checked = Signed::from_headers(req.headers())
@@ -475,7 +475,7 @@ pub async fn admit(store: &Store, mode: Mode, req: Request) -> Result<Request, R
     if let Err(r) = checked {
         if mode == Mode::Require {
             warn!("refused {} {pq}: {}", req.method(), r.1);
-            return Err(r.into_response());
+            return Err(r);
         }
         warn!(
             "ABE_LEADER=log: would refuse {} {pq} ({}): {}",
@@ -780,7 +780,7 @@ pub mod tests {
         let e = admit(&s, Mode::Require, request("POST", pq, body, None))
             .await
             .unwrap_err();
-        assert_eq!(e.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(e.0, StatusCode::UNAUTHORIZED);
         let e = admit(
             &s,
             Mode::Require,
@@ -788,7 +788,7 @@ pub mod tests {
         )
         .await
         .unwrap_err();
-        assert_eq!(e.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(e.0, StatusCode::UNAUTHORIZED);
         assert!(admit(&s, Mode::Log, request("POST", pq, body, None))
             .await
             .is_ok());
