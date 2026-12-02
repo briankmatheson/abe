@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+## 0.14.1
+
+- Fixed: releasing a volume that was claimed with a hostnqn answered 503
+  "released (epoch N) but the port was not cut cleanly: Invalid argument"
+  and left the old holder's host allowed (the fence still kept it out).
+  nvmet refuses `attr_allow_any_host` while `allowed_hosts` names a host
+  ("Can't set allow_any_host when explicit hosts are set!"); abe now
+  empties the list first.
+
 ## 0.14.0
 
 - `ABE_LEADER` (feature `leader`): abe can follow the leader of the cluster

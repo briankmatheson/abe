@@ -381,12 +381,16 @@ pub fn set_allowed_hosts(root: &Path, id: &str, hostnqn: Option<&str>) -> Result
             std::os::unix::fs::symlink(&host, &link)?;
         }
     } else {
-        fs::write(&any, "1")?;
+        // empty the list first: nvmet refuses allow_any_host while it
+        // names a host ("Can't set allow_any_host when explicit hosts are
+        // set!", EINVAL), which failed every release of a volume claimed
+        // with a hostnqn (2026-12-02, the simply -> timesink move test)
         if let Ok(d) = fs::read_dir(&allowed) {
             for l in d.flatten() {
                 fs::remove_file(l.path())?;
             }
         }
+        fs::write(&any, "1")?;
     }
     Ok(())
 }
