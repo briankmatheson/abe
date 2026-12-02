@@ -110,6 +110,7 @@ v4-mapped) is a 400: `fence needs an IPv4 client address`.
 | GET | [`/reexport`](#reexport) | Run the re-export pass now |
 | GET | [`/qos`](#qos), `/qos/<id>` | IOPS and bytes/s ceilings |
 | GET, POST | [`/claim/<id>`](#claim) | Read or take a volume's claim |
+| POST | [`/claim/<id>/release`](#claim) | Give a volume's claim back |
 | GET | [`/version`](#version) | Version and features |
 
 ### The export reply
@@ -218,6 +219,18 @@ The client address is the request's source, as for every export.
   The port is closed to everyone. Retry with the epoch in the message.
 - 400 for a bad field or an IPv6 caller, 404 for no such volume, 409 for
   a sealed base.
+
+`POST /claim/<id>/release` with `{"holder": NAME, "expect_epoch": EPOCH}`
+(abe >= 0.13.0, feature `release`): the holder gives the volume back after
+it has disconnected (a detach, a VM that moved or was deleted). Only the
+holder named in the claim, at the current epoch, may: anyone else, or a
+stale epoch, is a **409** with the claim as it stands. On **200** the
+reply is the claim as it now stands: the epoch one higher, no holder, VM,
+client or host NQN. The port is closed and anything still connected is
+cut (as in a handover), and nobody is admitted until the next
+`POST /claim/<id>`, which any box may then make without a takeover. A
+**503** means the release is recorded but the cut did not finish; the port
+admits nobody.
 
 ### /clone
 
@@ -343,6 +356,7 @@ abe never throttles anything itself. The initiator applies the ceiling.
 | `fence` | 0.5.0 | Ports are fenced to the caller. |
 | `grow` | 0.7.2 | `/grow`. |
 | `claim` | 0.10.0 | `/claim`, and handovers that cut the old holder. |
+| `release` | 0.13.0 | `POST /claim/<id>/release`. |
 | `base`, `clone` | 0.4.0 | Only with `ABE_THIN_POOL` set. |
 
 There is no feature flag for `/qos`; it exists from 0.7.0.

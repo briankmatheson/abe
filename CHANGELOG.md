@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+## 0.13.0
+
+- `POST /claim/<id>/release` (feature `release`): the holder of a volume's
+  claim gives it back, at its epoch, once it has disconnected. The epoch
+  grows, nobody holds the volume or is admitted, and the next box's
+  `POST /claim` takes it without an approved takeover. Before, a claim
+  could only be taken: a volume detached from a VM on one box (a drained
+  Kubernetes node) stayed held by that box, and every other box was
+  refused ("claim refused") until two admins approved a takeover. Anyone
+  but the holder, or a stale epoch, gets a 409.
+
 ## 0.12.0
 
 - Bandwidth in the QoS arbiter: every volume is capped at 80% of the

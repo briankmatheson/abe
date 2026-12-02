@@ -1,6 +1,6 @@
 [package]
 name = "abe"
-version = "0.12.0"
+version = "0.13.0"
 edition = "2021"
 description = "Abe Block Exporter: NVMe-oF/TCP volumes from an LVM thin pool, with an HTTP API"
 license = "GPL-3.0-or-later"
