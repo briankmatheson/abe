@@ -10,7 +10,7 @@ jobs:
   deb:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           fetch-depth: 0   # every tag, to tell whether this one is the newest
       - uses: dtolnay/rust-toolchain@stable
@@ -33,7 +33,7 @@ jobs:
           awk -v v="$v" '/^## /{p = index($0, v) > 0} p' CHANGELOG.md \
             | sed '1d' > notes.md
           test -s notes.md || echo "See CHANGELOG.md." > notes.md
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@v3
         with:
           name: abe ${{ steps.meta.outputs.version }}
           body_path: notes.md
