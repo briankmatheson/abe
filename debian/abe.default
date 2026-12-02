@@ -45,6 +45,18 @@
 #ABE_TLS_KEY=/etc/abe/key.pem
 #ABE_TLS_CA=/etc/abe/ca.pem
 
+# Who may drive this abe (abe >= 0.14). none (the default): abe works on
+# its own, as above: any client with a certificate from ABE_TLS_CA. log or
+# require: abe follows the leader of the cluster that drives it (xdebbie),
+# which registers with POST /leader; every request must be signed by that
+# leader's key in its current term. log checks and logs what require would
+# refuse but answers anyway; switch to require once the log is quiet.
+# ABE_LEADER_CA (default: ABE_TLS_CA) is what the leader's certificate must
+# chain to; ABE_LEADER_FILE keeps the leader abe follows across restarts.
+#ABE_LEADER=none
+#ABE_LEADER_CA=
+#ABE_LEADER_FILE=/var/lib/abe/leader.json
+
 # nft binary for the nvmet port fence (default: nft on PATH, else
 # /usr/sbin/nft). Every exported port is open only to the address that
 # asked for it (table inet abe).

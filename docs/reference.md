@@ -33,6 +33,9 @@ as unset for the variables marked *empty = default*.
 | `ABE_TLS_CERT` | `/etc/abe/cert.pem` | Server certificate, PEM, leaf first (*empty = default*). |
 | `ABE_TLS_KEY` | `/etc/abe/key.pem` | Its private key: PKCS#8, RSA or EC PEM (*empty = default*). |
 | `ABE_TLS_CA` | `/etc/abe/ca.pem` | CA bundle that client certificates must chain to (*empty = default*). |
+| `ABE_LEADER` | `none` | Who may drive abe ([/leader](#leader)). `none`: abe works on its own, mutual TLS only. `log`: every request is checked against the leader's signature and what `require` would refuse is logged (WARN), but answered. `require`: only the current leader's signed requests are answered. Any other value exits 2. |
+| `ABE_LEADER_CA` | `ABE_TLS_CA` | What the leader's certificate must chain to (*empty = default*). Unreadable: exits 3. |
+| `ABE_LEADER_FILE` | `/var/lib/abe/leader.json` | The leader abe follows, kept across restarts. A file that does not parse exits 3 (move it aside to forget the leader). |
 | `ABE_TRADDR` | `0.0.0.0` | IPv4 address nvmet listens on for every export. |
 | `ABE_ADVERTISE` | `ABE_TRADDR` | Address put in replies as `traddr` and in the `nvme connect` line (*empty = default*). |
 | `ABE_PORT_MIN` | `23000` | Lowest nvmet TCP port. |
@@ -111,6 +114,7 @@ v4-mapped) is a 400: `fence needs an IPv4 client address`.
 | GET | [`/qos`](#qos), `/qos/<id>` | IOPS and bytes/s ceilings |
 | GET, POST | [`/claim/<id>`](#claim) | Read or take a volume's claim |
 | POST | [`/claim/<id>/release`](#claim) | Give a volume's claim back |
+| GET, POST | [`/leader`](#leader) | The leader abe follows; a leader registers |
 | GET | [`/version`](#version) | Version and features |
 
 ### The export reply
@@ -342,9 +346,41 @@ not known, and for bytes/s no `ABE_QOS_MAX_BPS` is set. The `read_` and
 
 abe never throttles anything itself. The initiator applies the ceiling.
 
+### /leader
+
+With `ABE_LEADER=log` or `require` (abe >= 0.14, feature `leader`), abe
+follows one leader: the box that runs the cluster driving it (xdebbie's
+leader). With `ABE_LEADER=none` both methods answer 404.
+
+`POST /leader` with `{"term": {"number": N, "id": UUID}, "cert": PEM}`:
+the leader names itself, signed (below) with the key of the certificate it
+sends, which must chain to `ABE_LEADER_CA`. A term is ordered by `number`;
+`id` is the UUID the winning box made for that election. abe accepts a
+higher number than it follows, and the same term again from the same
+certificate (200, the record); anything else is a **409** naming the term
+abe follows. A bad signature or certificate is a **401**. The record is
+kept in `ABE_LEADER_FILE` and only ever moves forward.
+
+Every other request, `GET /leader` included, must be signed by the leader
+abe follows, in its term:
+
+| Header | Value |
+|---|---|
+| `X-Abe-Term` | `NUMBER/UUID` |
+| `X-Abe-Time` | Unix seconds; more than 60 s from abe's clock is refused. |
+| `X-Abe-Signature` | Base64 of an ECDSA P-256 / SHA-256 signature (DER) over the lines `ABE1`, the method, the path with its query, the body's SHA-256 in hex, `X-Abe-Time` and `X-Abe-Term`, joined by `\n`. |
+
+With `require`, an unsigned request or a bad signature is a **401**, an
+old term a **409** naming the current one (`{"error", "term"}`), and
+before any leader has registered every request is a **503**. With `log`
+the same checks run and each failure is a WARN line, but the request is
+answered. `GET /leader` answers `{"mode", "leader": {"term", "cert",
+"fingerprint", "since"}}`.
+
 ### /version
 
-`GET /version`: `{"version": "0.11.0", "features": [...], "tls": true}`.
+`GET /version`: `{"version": "0.14.0", "features": [...], "tls": true,
+"leader": "none"}`.
 
 | Feature | Since | Meaning |
 |---|---|---|
@@ -357,6 +393,7 @@ abe never throttles anything itself. The initiator applies the ceiling.
 | `grow` | 0.7.2 | `/grow`. |
 | `claim` | 0.10.0 | `/claim`, and handovers that cut the old holder. |
 | `release` | 0.13.0 | `POST /claim/<id>/release`. |
+| `leader` | 0.14.0 | `ABE_LEADER`, `/leader`, signed requests; `"leader"` says which mode is on. |
 | `base`, `clone` | 0.4.0 | Only with `ABE_THIN_POOL` set. |
 
 There is no feature flag for `/qos`; it exists from 0.7.0.

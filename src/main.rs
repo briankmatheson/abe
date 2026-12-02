@@ -24,7 +24,9 @@ use uuid::Uuid;
 
 mod claim;
 mod knock;
+mod leader;
 mod qos;
+mod thumbs;
 //use env_inventory;
 
 const CONFIGFS_PATH: &str = "/sys/kernel/config";
@@ -902,6 +904,8 @@ struct Version {
     features: Vec<&'static str>,
     /// the API is served over mutual TLS (ABE_TLS)
     tls: bool,
+    /// ABE_LEADER: none (abe on its own), log or require
+    leader: &'static str,
 }
 
 impl Message {
@@ -2688,7 +2692,7 @@ async fn version() -> Json<Version> {
 
 fn version_info() -> Version {
     let mut features = vec![
-        "reexport", "ports", "name", "trim", "tls", "fence", "grow", "claim", "release",
+        "reexport", "ports", "name", "trim", "tls", "fence", "grow", "claim", "release", "leader",
     ];
     if thin_pool().is_some() {
         // bases are only useful as thin clone origins
@@ -2698,6 +2702,7 @@ fn version_info() -> Version {
         version: env!("CARGO_PKG_VERSION"),
         features,
         tls: tls_enabled(),
+        leader: leader::mode().name(),
     }
 }
 
@@ -4228,6 +4233,7 @@ async fn main() {
     // /etc/default/abe fails here, before nvmet, the fence or the port
     // reservation have been touched.
     let listen = listen_config();
+    leader_config();
 
     if let Err(e) = ensure_configfs_mounted().and_then(|_| ensure_nvmet_present()) {
         error!("cannot set up nvmet: {e}");
@@ -4277,7 +4283,9 @@ async fn main() {
         .route("/qos/:id", get(qos_one))
         .route("/claim/:id", get(claim_get).post(claim_post))
         .route("/claim/:id/release", axum::routing::post(release_post))
-        .route("/version", get(version));
+        .route("/leader", get(leader::get).post(leader::post))
+        .route("/version", get(version))
+        .layer(axum::middleware::from_fn(leader::guard));
 
     info!(
         "vg={} thin_pool={:?} bind={} advertise={} nvmet={} ports={port_min}-{port_max} nft={} tls={}",
@@ -4295,6 +4303,48 @@ async fn main() {
         warn!("ABE_FENCE_REQUIRE_CLAIM is off: GET /id from another address still moves a fence (implicit claim, logged as UNCLAIMED FENCE MOVE)");
     }
     serve(app, listen).await;
+}
+
+/// ABE_LEADER: exits 2 on a bad value and 3 when the leader record or
+/// ABE_LEADER_CA (default ABE_TLS_CA) cannot be loaded, having changed
+/// nothing on the host.
+fn leader_config() {
+    let mode = match leader::Mode::parse(&var("ABE_LEADER").unwrap_or_default()) {
+        Ok(m) => m,
+        Err(e) => {
+            error!("{e}");
+            std::process::exit(2);
+        }
+    };
+    if mode == leader::Mode::None {
+        info!("ABE_LEADER=none: abe works on its own (mutual TLS only)");
+        return;
+    }
+    let ca = tls_path("ABE_LEADER_CA", &tls_paths().2.to_string_lossy());
+    let store = fs::read_to_string(&ca)
+        .map_err(|e| format!("ABE_LEADER_CA {}: {e}", ca.display()))
+        .and_then(|pem| leader::Store::open(leader::store_path(), &pem));
+    match store {
+        Ok(s) => {
+            match s.current() {
+                Some(r) => info!(
+                    "ABE_LEADER={}: following term {} (since {})",
+                    mode.name(),
+                    r.term,
+                    r.since
+                ),
+                None => info!(
+                    "ABE_LEADER={}: no leader yet; waiting for POST /leader",
+                    mode.name()
+                ),
+            }
+            let _ = leader::STORE.set(s);
+        }
+        Err(e) => {
+            error!("ABE_LEADER={}: {e}", mode.name());
+            std::process::exit(3);
+        }
+    }
 }
 
 /// What `serve` needs, resolved by `listen_config` before startup side
@@ -4368,7 +4418,12 @@ async fn serve(app: Router, listen: Listen) {
         servers.spawn(async move {
             let r = match tls {
                 Some(cfg) => {
-                    axum_server::bind_rustls(addr, RustlsConfig::from_config(cfg))
+                    axum_server::bind(addr)
+                        .acceptor(thumbs::ThumbsUp(
+                            axum_server::tls_rustls::RustlsAcceptor::new(
+                                RustlsConfig::from_config(cfg),
+                            ),
+                        ))
                         .serve(svc)
                         .await
                 }
@@ -5178,6 +5233,36 @@ mod tests {
             ),
             Ok(r) => panic!("served without a client certificate: {r}"),
         }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn answers_a_client_that_is_not_tls_with_a_thumbs_up() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let cfg = tls_config_from(
+            &cert("server.pem"),
+            &cert("server-key.pem"),
+            &cert("ca.pem"),
+        )
+        .unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new().route("/version", get(version));
+        let server = tokio::spawn(
+            axum_server::from_tcp(listener)
+                .acceptor(thumbs::ThumbsUp(
+                    axum_server::tls_rustls::RustlsAcceptor::new(RustlsConfig::from_config(cfg)),
+                ))
+                .serve(app.into_make_service_with_connect_info::<SocketAddr>()),
+        );
+        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        s.write_all(b"GET /version HTTP/1.1\r\n\r\n").await.unwrap();
+        let mut out = vec![];
+        s.read_to_end(&mut out).await.unwrap();
+        assert_eq!(out, thumbs::REPLY);
+        // TLS still works through it
+        let reply = tls_get_version(&tls_client(true), addr).await.unwrap();
+        assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
         server.abort();
     }
 
