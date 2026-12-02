@@ -2190,6 +2190,110 @@ async fn claim_post(
     }
 }
 
+/// Under OPS: the whole of `POST /claim/<id>/release`.
+fn release_locked(
+    id: &str,
+    req: &claim::ReleaseRequest,
+    client: Ipv4Addr,
+) -> Res<std::result::Result<claim::Claim, Box<claim::Claim>>> {
+    let lvs = list_lvs().map_err(Fail::ctx("lvs"))?;
+    let lv = lvs
+        .iter()
+        .find(|l| l.name == id)
+        .ok_or_else(|| Fail::not_found(id))?;
+    let cur = claim::Claim::from_tags(&lv.tags);
+    let new = match claim::decide_release(&cur, req, &now_rfc3339()) {
+        Ok(n) => n,
+        Err(c) => {
+            info!(
+                "release of {id} by {} at epoch {} (from {client}) refused: epoch {} held by {:?}",
+                req.holder, req.expect_epoch, c.epoch, c.holder
+            );
+            return Ok(Err(c));
+        }
+    };
+    match existing_export(id) {
+        Some(svc) => {
+            let port = svc.parse::<u16>().map_err(|e| {
+                Fail::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("{id}: trsvcid {svc:?}: {e}"),
+                )
+            })?;
+            let mut steps = NvmetSteps {
+                id,
+                tags: &lv.tags,
+                port,
+                persisted: false,
+            };
+            claim::release(&mut steps, &new).map_err(|e| {
+                if steps.persisted {
+                    Fail::new(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        format!(
+                            "{id}: released (epoch {}) but the port was not cut cleanly: {e}; port {port} admits nobody",
+                            new.epoch
+                        ),
+                    )
+                } else {
+                    Fail::ctx("record release")(e)
+                }
+            })?;
+        }
+        None => {
+            // Not exported: nothing to close or cut; keep its port tag.
+            let (del, add) = new.retag(&lv.tags);
+            retag(id, &del, &add).map_err(Fail::ctx("record release"))?;
+        }
+    }
+    info!(
+        "release of {id}: epoch {} by {} (from {client}); nobody holds it or is admitted",
+        new.epoch, req.holder
+    );
+    Ok(Ok(new))
+}
+
+/// POST /claim/<id>/release `{"holder", "expect_epoch"}`: the holder gives
+/// the volume back (it has disconnected: a detach, a VM that moved or was
+/// deleted). 200 with the claim as it now stands (no holder, epoch + 1);
+/// 409 with the current claim when the caller is not the holder or its
+/// epoch is stale.
+async fn release_post(
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    EP(id): EP<String>,
+    Json(req): Json<claim::ReleaseRequest>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let client = match client_ip(peer) {
+        Ok(c) => c,
+        Err(f) => return f.into_api().into_response(),
+    };
+    if !valid_tag_value(&req.holder) {
+        return Fail::bad_request(format!(
+            "bad holder {:?}: use [A-Za-z0-9._+:-]{{1,128}}",
+            req.holder
+        ))
+        .into_api()
+        .into_response();
+    }
+    let i = id.clone();
+    match run_blocking(move || with_ops(|| release_locked(&i, &req, client))).await {
+        Ok(Ok(c)) => Json(c).into_response(),
+        Ok(Err(c)) => (
+            StatusCode::CONFLICT,
+            Json(ClaimConflict {
+                error: format!(
+                    "{id} is at epoch {}, held by {:?}: only its holder at that epoch may release it",
+                    c.epoch, c.holder
+                ),
+                claim: *c,
+            }),
+        )
+            .into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
 /// GET /claim/<id>: the claim as it stands (epoch 0, no holder: never
 /// claimed).
 async fn claim_get(EP(id): EP<String>) -> std::result::Result<Json<claim::Claim>, ApiError> {
@@ -2584,7 +2688,7 @@ async fn version() -> Json<Version> {
 
 fn version_info() -> Version {
     let mut features = vec![
-        "reexport", "ports", "name", "trim", "tls", "fence", "grow", "claim",
+        "reexport", "ports", "name", "trim", "tls", "fence", "grow", "claim", "release",
     ];
     if thin_pool().is_some() {
         // bases are only useful as thin clone origins
@@ -4172,6 +4276,7 @@ async fn main() {
         .route("/qos", get(qos_all))
         .route("/qos/:id", get(qos_one))
         .route("/claim/:id", get(claim_get).post(claim_post))
+        .route("/claim/:id/release", axum::routing::post(release_post))
         .route("/version", get(version));
 
     info!(

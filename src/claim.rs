@@ -179,6 +179,46 @@ pub fn decide(
     })
 }
 
+/// Body of `POST /claim/<id>/release`: the holder giving the volume back.
+#[derive(Deserialize, Clone, Debug)]
+pub struct ReleaseRequest {
+    pub holder: String,
+    pub expect_epoch: u64,
+}
+
+/// The claim after a release: only the holder, at the current epoch, may
+/// give it back. The epoch still grows (a claimer that read the old one
+/// loses its compare-and-set) and nobody holds it or is admitted, so the
+/// next `POST /claim` from any box takes it without an approved takeover.
+/// Err(the current claim, for the 409) otherwise.
+pub fn decide_release(
+    cur: &Claim,
+    req: &ReleaseRequest,
+    now: &str,
+) -> std::result::Result<Claim, Box<Claim>> {
+    if req.expect_epoch != cur.epoch || cur.holder.as_deref() != Some(req.holder.as_str()) {
+        return Err(Box::new(cur.clone()));
+    }
+    Ok(Claim {
+        epoch: cur.epoch + 1,
+        holder: None,
+        vm: None,
+        since: Some(now.to_string()),
+        client: None,
+        hostnqn: None,
+    })
+}
+
+/// A release's steps: persist the empty claim, close the port, cut what is
+/// left on it (the holder should have disconnected already; a controller it
+/// forgot must not keep writing), and admit nobody. Nothing after a failed
+/// step runs, so a failure leaves the port closed.
+pub fn release(s: &mut impl Steps, c: &Claim) -> Result<()> {
+    s.persist(c)?;
+    s.close()?;
+    s.cut(None)
+}
+
 /// A fence change without a claim (`GET /id` from another address, an
 /// old xdebbied): still bumps the epoch, so a claimer that read the
 /// epoch before it loses its compare-and-set; the holder is unknown.
@@ -675,6 +715,65 @@ mod tests {
             assert!(handover(&mut r, &c, true).is_err());
             assert_eq!(r.0, done, "failing {fail}");
         }
+    }
+
+    #[test]
+    fn only_the_holder_at_its_epoch_releases() {
+        let held = decide(&Claim::default(), &req("simply", 0), B, "t").unwrap();
+        let rel = |h: &str, e| ReleaseRequest {
+            holder: h.into(),
+            expect_epoch: e,
+        };
+        let r = decide_release(&held, &rel("simply", 1), "u").unwrap();
+        assert_eq!(r.epoch, 2);
+        assert_eq!(
+            (r.holder, r.vm, r.client, r.hostnqn),
+            (None, None, None, None)
+        );
+        assert_eq!(r.since.as_deref(), Some("u"));
+        // another box, a stale epoch, or a claim nobody holds: 409
+        assert_eq!(
+            *decide_release(&held, &rel("timesink", 1), "u").unwrap_err(),
+            held
+        );
+        assert_eq!(
+            *decide_release(&held, &rel("simply", 0), "u").unwrap_err(),
+            held
+        );
+        let free = Claim::default();
+        assert!(decide_release(&free, &rel("simply", 0), "u").is_err());
+    }
+
+    #[test]
+    fn a_released_claim_is_taken_by_anyone() {
+        let held = decide(&Claim::default(), &req("simply", 0), B, "t").unwrap();
+        let r = decide_release(
+            &held,
+            &ReleaseRequest {
+                holder: "simply".into(),
+                expect_epoch: 1,
+            },
+            "u",
+        )
+        .unwrap();
+        let c = decide(&r, &req("timesink", 2), A, "v").unwrap();
+        assert_eq!((c.epoch, c.holder.as_deref()), (3, Some("timesink")));
+        // the tags round-trip with nothing held
+        assert_eq!(Claim::from_tags(&r.to_tags()), r);
+    }
+
+    #[test]
+    fn release_closes_and_cuts_and_admits_nobody() {
+        let c = Claim {
+            epoch: 2,
+            ..Claim::default()
+        };
+        let mut r = Rec(vec![], "-");
+        release(&mut r, &c).unwrap();
+        assert_eq!(r.0, ["persist 2", "close", "cut None"]);
+        let mut r = Rec(vec![], "close");
+        assert!(release(&mut r, &c).is_err());
+        assert_eq!(r.0, ["persist 2", "close"]);
     }
 
     const TCP: &str = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
