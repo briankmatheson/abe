@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+## 0.14.0
+
+- `ABE_LEADER` (feature `leader`): abe can follow the leader of the cluster
+  that drives it and answer nobody else. `none`, the default, is abe on
+  its own, as before. With `log` or `require`, the leader registers with
+  `POST /leader` (its certificate, chained to `ABE_LEADER_CA`, and its
+  term: a number and the UUID it made for that election), and every
+  request must be signed by that leader's key in that term. abe keeps the
+  leader in `ABE_LEADER_FILE` and only moves it forward: a deposed leader's
+  requests are refused (409) with the current term, anyone else's (401).
+  `log` checks and logs, and answers anyway, for the switch-over.
+- A connection that is not TLS gets a green thumbs up and a close, as
+  xdebbied answers, instead of a TLS alert.
+
 ## 0.13.0
 
 - `POST /claim/<id>/release` (feature `release`): the holder of a volume's
