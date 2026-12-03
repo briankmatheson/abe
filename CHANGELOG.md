@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+## 0.15.0
+
+- abe never sets nvmet's `attr_allow_any_host` any more. Every export
+  admits one host NQN: the one the claim names; else, for a caller on the
+  abe box itself, that box's `/etc/nvme/hostnqn`; else the one that address
+  last claimed a volume with; else one derived from the address, which the
+  reply's `nvme connect` line then names (`--hostnqn`, `--hostid`). A
+  released volume admits nobody until the next claim. Replies have
+  `hostnqn`.
+- On upgrade, exports with nothing connected are closed to other hosts at
+  the first start. One connected since before 0.15 with no host NQN
+  recorded is left as it is until it is claimed, attached or exported
+  again. A client that never claims must then use the `nvme connect` line
+  from the reply of `GET /id/<id>`.
+
 ## 0.14.1
 
 - Fixed: releasing a volume that was claimed with a hostnqn answered 503

@@ -70,8 +70,13 @@ ABE_TRADDR=10.22.1.1
 ABE_ADVERTISE=10.22.1.1
 ```
 
-nvmet accepts any host NQN (`attr_allow_any_host` is 1) unless a
-[claim](#claims-one-holder-at-a-time) names one. The fence below decides
+nvmet admits one host NQN per export (`attr_allow_any_host` is always 0):
+the one a [claim](#claims-one-holder-at-a-time) names. For a request that
+names none, abe picks it from the caller's address: this box's own
+`/etc/nvme/hostnqn` when the caller is on the abe box, else the one that
+address last claimed a volume with, else one derived from the address. The
+derived one is in the reply's `nvme connect` line, so use that line as it
+is. A volume nobody holds admits nobody. The fence below decides
 who may connect; a host NQN is not a secret, so restricting it guards
 against mistakes (a confused box), not against an attacker.
 
@@ -185,8 +190,8 @@ started (`ct direction reply`) and is never reset.
 ### Claims: one holder at a time
 
 Every volume has a **claim**: an epoch that only goes up, a holder (a box
-name), the VM it is for, since when, the client address and optionally
-the one host NQN nvmet admits. It is kept in LVM tags (`abe_epoch`,
+name), the VM it is for, since when, the client address and the one host
+NQN nvmet admits. It is kept in LVM tags (`abe_epoch`,
 `abe_holder`, `abe_vm`, `abe_since`, `abe_client`, `abe_hostnqn`), so it
 survives restarts and reboots. A volume nobody claimed is at epoch 0.
 

@@ -28,6 +28,9 @@ consumer to another box; its data cannot move between abes yet.
    sudo nvme connect -a 10.22.1.1 -t tcp -s 23001 -n VOLUME_ID
    ```
 
+   If the reply's line has `--hostnqn` and `--hostid`, keep them: nvmet
+   admits no other host.
+
 3. Find the disk by its stable name:
 
    ```

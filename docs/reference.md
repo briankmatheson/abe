@@ -124,11 +124,12 @@ adds to it.
 
 | Field | Meaning |
 |---|---|
-| `message` | A ready-to-run line: `sudo nvme connect -a <traddr> -t tcp -s <port> -n <id>`. For a sealed base: `<id> is a sealed base; clone it`. For a delete: `deleted <id>`. |
+| `message` | A ready-to-run line: `sudo nvme connect -a <traddr> -t tcp -s <port> -n <id>`, with `--hostnqn` and `--hostid` when abe derived them from your address. For a sealed base: `<id> is a sealed base; clone it`. For a delete: `deleted <id>`. |
 | `id` | Volume id: 32 hex characters. |
 | `port` | nvmet TCP port (trsvcid), as a string. Empty for a sealed base. |
 | `traddr` | `ABE_ADVERTISE`. |
 | `nqn` | Same as `id`. |
+| `hostnqn` | The only host NQN nvmet admits. |
 | `bytes` | LV size in bytes. Absent on a delete. |
 | `perf` | New volumes from `/configure` only: `bs`, `iodepth`, `seconds`, `write_mib_s`, `write_iops`, `write_lat_us`, `trimmed`. `null` when the check was skipped or off. |
 | `existing` | `true` when `name` or `base` matched a volume that already existed. |
@@ -204,7 +205,7 @@ without it axum answers 415, and a body that does not parse is a 400 or
 | `holder` | yes | The claimer's name (a box), `[A-Za-z0-9._+:-]{1,128}`. |
 | `expect_epoch` | yes | The epoch the claimer last saw. |
 | `vm` | no | What it is for, same characters. |
-| `hostnqn` | no | The only NVMe host NQN nvmet will admit (`nqn.…`, `[A-Za-z0-9._:-]`, at most 223 bytes). Without it any host NQN is admitted. |
+| `hostnqn` | no | The only NVMe host NQN nvmet will admit (`nqn.…`, `[A-Za-z0-9._:-]`, at most 223 bytes). Without it abe picks one from the caller's address ([Network](network.md)). |
 
 The client address is the request's source, as for every export.
 
@@ -414,7 +415,7 @@ and survives reboots. abe keeps no state file for volumes.
 | `abe_holder=<name>` | claims | Who holds it; cleared by an implicit claim. |
 | `abe_vm=<vm>` | claims | What it was claimed for. |
 | `abe_since=<rfc3339>` | claims, implicit claims | When. |
-| `abe_hostnqn=<nqn>` | claims with `hostnqn` | The only host NQN nvmet admits; re-applied at every re-export. |
+| `abe_hostnqn=<nqn>` | exports and claims | The only host NQN nvmet admits; re-applied at every re-export. |
 
 `lvs -o lv_name,lv_tags abe` shows them.
 
@@ -503,7 +504,7 @@ that comes from elsewhere is marked *inherited*.
 | Port choice | Lowest free; after a restart the `abe_port` port if free | — |
 | Subsystems, namespaces | One subsystem with namespace 1 per export | — |
 | Who may connect | One IPv4 address per port | Other packets to the port get a TCP reset, established or not. |
-| Host NQN | Any (`attr_allow_any_host=1`), or the one a claim names | A host NQN is not a secret; the fence is the real gate. |
+| Host NQN | One per export: the one a claim names, or the one abe picks for the address | A host NQN is not a secret; the fence is the real gate. |
 
 ### Volumes
 
