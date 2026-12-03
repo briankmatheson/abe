@@ -57,7 +57,8 @@ pub const TAG_VM: &str = "abe_vm";
 /// `abe_since=<rfc3339>`: when the claim (or implicit move) happened.
 pub const TAG_SINCE: &str = "abe_since";
 /// `abe_hostnqn=<nqn>`: the only NVMe host NQN nvmet admits (absent:
-/// any host, `attr_allow_any_host` 1).
+/// exported before abe 0.15, or given back; `attr_allow_any_host` is
+/// never set).
 pub const TAG_HOSTNQN: &str = "abe_hostnqn";
 
 /// The claim on one volume, as `GET /claim/<id>` shows it.
@@ -351,10 +352,36 @@ pub fn port_dir_of(root: &Path, id: &str) -> Option<PathBuf> {
         .find(|p| p.join("subsystems").join(id).exists())
 }
 
+/// The host NQN and host id abe gives a client it knows only by address:
+/// the same pair every time, and the reply's `nvme connect` line names
+/// them. The NQN carries the host id, as the kernel wants it.
+pub fn derived_host(ip: Ipv4Addr) -> (String, String) {
+    let [a, b, c, d] = ip.octets();
+    let id = format!("abe00000-0000-4000-8000-0000{a:02x}{b:02x}{c:02x}{d:02x}");
+    (format!("nqn.2014-08.org.nvmexpress:uuid:{id}"), id)
+}
+
+/// The host NQN to admit for `ip` when the request names none: `own` (this
+/// box's, when `ip` is one of its addresses), else the one `ip` last
+/// claimed a volume with, else the one derived from the address.
+pub fn host_for(ip: Ipv4Addr, own: Option<String>, claims: &[Claim]) -> String {
+    let derived = derived_host(ip).0;
+    let addr = ip.to_string();
+    own.or_else(|| {
+        claims
+            .iter()
+            .filter(|c| c.client.as_deref() == Some(addr.as_str()))
+            .filter(|c| c.hostnqn.as_ref().is_some_and(|n| *n != derived))
+            .max_by(|a, b| a.since.cmp(&b.since))
+            .and_then(|c| c.hostnqn.clone())
+    })
+    .unwrap_or(derived)
+}
+
 /// Make `hostnqn` the only host subsystem `id` admits (`allowed_hosts`
-/// holds just its link, `attr_allow_any_host` 0), or, with None, admit
-/// any host again (links removed, `attr_allow_any_host` 1). nvmet checks
-/// this at connect time only; existing controllers are what `cut` is for.
+/// holds just its link), or, with None, admit nobody (links removed).
+/// `attr_allow_any_host` is 0 either way. nvmet checks this at connect
+/// time only; existing controllers are what `cut` is for.
 pub fn set_allowed_hosts(root: &Path, id: &str, hostnqn: Option<&str>) -> Result<()> {
     let subsys = root.join("subsystems").join(id);
     let allowed = subsys.join("allowed_hosts");
@@ -381,23 +408,19 @@ pub fn set_allowed_hosts(root: &Path, id: &str, hostnqn: Option<&str>) -> Result
             std::os::unix::fs::symlink(&host, &link)?;
         }
     } else {
-        // empty the list first: nvmet refuses allow_any_host while it
-        // names a host ("Can't set allow_any_host when explicit hosts are
-        // set!", EINVAL), which failed every release of a volume claimed
-        // with a hostnqn (2026-12-02, the simply -> timesink move test)
+        fs::write(&any, "0")?;
         if let Ok(d) = fs::read_dir(&allowed) {
             for l in d.flatten() {
                 fs::remove_file(l.path())?;
             }
         }
-        fs::write(&any, "1")?;
     }
     Ok(())
 }
 
 /// Tear down every nvmet controller on `id`'s port and wait until their
 /// in-flight I/O is finished, then export it again on the same port with
-/// `hostnqn` as its only host (or any host). Run with the port closed in
+/// `hostnqn` as its only host (None: nobody). Run with the port closed in
 /// the fence.
 ///
 /// - Removing `ports/<p>/subsystems/<id>` makes the kernel delete every
@@ -880,15 +903,38 @@ mod tests {
             .map(|e| e.file_name().into_string().unwrap())
             .collect();
         assert_eq!(hosts, [nqn]);
-        // a new holder's NQN replaces it; None opens it to any host again
+        // a new holder's NQN replaces it; None admits nobody
         set_allowed_hosts(&t.0, id, Some("nqn.c")).unwrap();
         assert_eq!(fs::read_dir(sub.join("allowed_hosts")).unwrap().count(), 1);
         set_allowed_hosts(&t.0, id, None).unwrap();
         assert_eq!(fs::read_dir(sub.join("allowed_hosts")).unwrap().count(), 0);
         assert_eq!(
             fs::read_to_string(sub.join("attr_allow_any_host")).unwrap(),
-            "1"
+            "0"
         );
+    }
+
+    #[test]
+    fn host_for_a_client_that_names_none() {
+        let ip: Ipv4Addr = "10.22.5.1".parse().unwrap();
+        let (derived, hostid) = derived_host(ip);
+        assert_eq!(hostid, "abe00000-0000-4000-8000-00000a160501");
+        assert!(valid_hostnqn(&derived) && derived.ends_with(&hostid));
+        let c = |client: &str, nqn: &str, since: &str| Claim {
+            client: Some(client.into()),
+            hostnqn: Some(nqn.into()),
+            since: Some(since.into()),
+            ..Claim::default()
+        };
+        let claims = [
+            c("10.22.5.1", "nqn.old", "2026-12-01T00:00:00Z"),
+            c("10.22.5.1", "nqn.new", "2026-12-02T00:00:00Z"),
+            c("10.22.5.1", &derived, "2026-12-03T00:00:00Z"),
+            c("10.22.0.1", "nqn.other", "2026-12-03T00:00:00Z"),
+        ];
+        assert_eq!(host_for(ip, None, &claims), "nqn.new");
+        assert_eq!(host_for(ip, Some("nqn.own".into()), &claims), "nqn.own");
+        assert_eq!(host_for(ip, None, &claims[3..]), derived);
     }
 
     #[test]

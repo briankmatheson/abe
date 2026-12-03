@@ -883,6 +883,9 @@ struct Message {
     /// the address the port is fenced to: the caller's own
     #[serde(default, skip_serializing_if = "Option::is_none")]
     client: Option<String>,
+    /// the only host NQN nvmet admits
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    hostnqn: Option<String>,
 }
 
 /// Reply of GET /seal/<id>.
@@ -924,7 +927,24 @@ impl Message {
             base: None,
             sealed: None,
             client: None,
+            hostnqn: None,
         }
+    }
+
+    /// The export is `client`'s, connecting as `hostnqn`. When abe derived
+    /// that from the address, the connect line has to name it.
+    fn admitting(mut self, client: Ipv4Addr, hostnqn: Option<&str>) -> Message {
+        let (nqn, hostid) = claim::derived_host(client);
+        if hostnqn == Some(nqn.as_str()) {
+            // `-n <id>` stays last: scripts take the id from there
+            self.message = format!(
+                "sudo nvme connect -a {} -t tcp -s {} --hostnqn {nqn} --hostid {hostid} -n {}",
+                self.traddr, self.port, self.id
+            );
+        }
+        self.client = Some(client.to_string());
+        self.hostnqn = hostnqn.map(str::to_string);
+        self
     }
 
     /// The reply for a sealed base: nothing to connect to.
@@ -941,6 +961,7 @@ impl Message {
             base: Some(image.to_string()),
             sealed: Some(true),
             client: None,
+            hostnqn: None,
         }
     }
 }
@@ -1567,9 +1588,15 @@ fn fence_rebuild() -> Result<FenceSync> {
         let Some(lv) = lvs.iter().find(|l| &l.name == id) else {
             continue;
         };
-        if let Some(nqn) = tag_value(&lv.tags, claim::TAG_HOSTNQN) {
-            if let Err(e) = claim::set_allowed_hosts(Path::new(&nvmet_path()), id, Some(nqn)) {
-                warn!("{id}: cannot restrict hosts to {nqn}: {e}");
+        let tagged = tag_value(&lv.tags, claim::TAG_HOSTNQN).map(str::to_string);
+        if tagged.is_none() && !established_peers(*port).is_empty() {
+            // Connected since before abe 0.15, under a host NQN abe never
+            // learnt: naming another would refuse its next reconnect.
+            warn!("{id} on {port}: connected with no host NQN recorded; left as it is until it is claimed or attached again");
+        } else {
+            let nqn = tagged.or_else(|| client.map(|ip| host_in(&lvs, ip)));
+            if let Err(e) = claim::set_allowed_hosts(Path::new(&nvmet_path()), id, nqn.as_deref()) {
+                warn!("{id}: cannot restrict hosts to {nqn:?}: {e}");
             }
         }
         if let Some(ip) = client {
@@ -1723,7 +1750,12 @@ fn reexport_one(
     if client.is_none() {
         set_port_tag(id, &lv.tags, want)?;
     }
-    if let Some(nqn) = tag_value(&lv.tags, claim::TAG_HOSTNQN) {
+    let nqn = match (tag_value(&lv.tags, claim::TAG_HOSTNQN), client) {
+        (Some(n), _) => Some(n.to_string()),
+        (None, Some(ip)) => Some(host_for_client(ip)?),
+        (None, None) => None,
+    };
+    if let Some(nqn) = &nqn {
         if let Err(e) = claim::set_allowed_hosts(Path::new(&nvmet_path()), id, Some(nqn)) {
             warn!("re-export of {id}: cannot restrict hosts to {nqn}: {e}; unexporting");
             if let Err(e2) = remove_export(id) {
@@ -1942,6 +1974,35 @@ fn cut_wait() -> std::time::Duration {
     )
 }
 
+/// This box's own host NQN, when `ip` is one of its addresses: an
+/// initiator on the abe box itself (xdebbied filling a base) connects
+/// under it.
+fn own_hostnqn(ip: Ipv4Addr) -> Option<String> {
+    let mine = nix::ifaddrs::getifaddrs().ok()?.any(|i| {
+        i.address
+            .and_then(|a| a.as_sockaddr_in().map(|s| s.ip()))
+            .is_some_and(|a| a == ip)
+    });
+    if !mine {
+        return None;
+    }
+    let s = fs::read_to_string("/etc/nvme/hostnqn").ok()?;
+    Some(s.trim().to_string()).filter(|s| claim::valid_hostnqn(s))
+}
+
+/// The host NQN to admit for `ip` when its request names none.
+fn host_in(lvs: &[Lv], ip: Ipv4Addr) -> String {
+    let claims: Vec<_> = lvs
+        .iter()
+        .map(|l| claim::Claim::from_tags(&l.tags))
+        .collect();
+    claim::host_for(ip, own_hostnqn(ip), &claims)
+}
+
+fn host_for_client(ip: Ipv4Addr) -> Result<String> {
+    Ok(host_in(&list_lvs()?, ip))
+}
+
 /// The real handover steps for one exported volume.
 struct NvmetSteps<'a> {
     id: &'a str,
@@ -2005,13 +2066,22 @@ fn hand_over(
     tags: &[String],
     port: u16,
     old: &claim::Claim,
-    new: &claim::Claim,
+    new: &mut claim::Claim,
 ) -> Res<()> {
     let (admitted, peers) = live_port(port).map_err(Fail::ctx("fence"))?;
     let live = claim::Live {
         admitted: &admitted,
         peers: &peers,
     };
+    // Nothing changes hands and the client is connected since before abe
+    // 0.15, under a host NQN abe never learnt: leave it be.
+    if new.hostnqn.is_none() && (peers.is_empty() || claim::needs_cut(old, new, &live)) {
+        let ip = new.client.as_deref().and_then(|c| c.parse().ok());
+        if let Some(ip) = ip {
+            new.hostnqn = Some(host_for_client(ip).map_err(Fail::ctx("lvs"))?);
+        }
+    }
+    let new = &*new;
     let cut = claim::needs_cut(old, new, &live);
     if cut {
         warn!(
@@ -2057,7 +2127,6 @@ struct ClaimReply {
     holder: Option<String>,
     vm: Option<String>,
     since: Option<String>,
-    hostnqn: Option<String>,
 }
 
 /// A claim's outcome: won, or lost to the claim shown.
@@ -2093,7 +2162,7 @@ fn claim_locked(id: &str, req: &claim::ClaimRequest, client: Ipv4Addr) -> Res<Cl
         return Err(Fail::conflict(format!("{id} is a sealed base; clone it")));
     }
     let cur = claim::Claim::from_tags(&lv.tags);
-    let new = match claim::decide(&cur, req, client, &now_rfc3339()) {
+    let mut new = match claim::decide(&cur, req, client, &now_rfc3339()) {
         Ok(n) => n,
         Err(c) => {
             info!(
@@ -2111,13 +2180,14 @@ fn claim_locked(id: &str, req: &claim::ClaimRequest, client: Ipv4Addr) -> Res<Cl
                     format!("{id}: trsvcid {svc:?}: {e}"),
                 )
             })?;
-            hand_over(id, &lv.tags, port, &cur, &new)?;
+            hand_over(id, &lv.tags, port, &cur, &mut new)?;
             svc
         }
         None => {
             // Not exported (yet): nobody can be connected. Record first,
             // then export closed, restrict hosts, admit.
             let port = pick_port()?;
+            new.hostnqn.get_or_insert_with(|| host_in(&lvs, client));
             let mut steps = NvmetSteps {
                 id,
                 tags: &lv.tags,
@@ -2142,15 +2212,12 @@ fn claim_locked(id: &str, req: &claim::ClaimRequest, client: Ipv4Addr) -> Res<Cl
         "claim of {id}: epoch {} to {} (vm {:?}) at {client}",
         new.epoch, req.holder, new.vm
     );
-    let mut m = Message::exported(id, &svc);
-    m.client = Some(client.to_string());
     Ok(ClaimOutcome::Won(Box::new(ClaimReply {
-        export: m,
+        export: Message::exported(id, &svc).admitting(client, new.hostnqn.as_deref()),
         epoch: new.epoch,
         holder: new.holder,
         vm: new.vm,
         since: new.since,
-        hostnqn: new.hostnqn,
     })))
 }
 
@@ -2327,14 +2394,17 @@ fn cut_leftovers(lv: &Lv, port: u16, client: Ipv4Addr) {
         return;
     }
     warn!("{id} on {port} is fenced to {client} but {foreign:?} still connected; cutting");
-    let hostnqn = tag_value(&lv.tags, claim::TAG_HOSTNQN);
     let r = fence_set_port(port, None)
-        .and_then(|_| {
+        .and_then(|_| match tag_value(&lv.tags, claim::TAG_HOSTNQN) {
+            Some(n) => Ok(n.to_string()),
+            None => host_for_client(client),
+        })
+        .and_then(|hostnqn| {
             claim::cut(
                 Path::new(&nvmet_path()),
                 id,
                 port,
-                hostnqn,
+                Some(&hostnqn),
                 cut_wait(),
                 claim::proc_socks,
             )
@@ -2721,21 +2791,22 @@ fn create_and_export(
     export_new(id, tags, client).inspect_err(|_| rollback_lv(id))
 }
 
-/// Under OPS: export `id` on `port` and open the port to `client`. If
-/// the fence cannot be opened the export is torn down again: a volume
-/// nobody can reach is worse than an error.
-fn export_to(id: &str, port: u16, client: Ipv4Addr) -> Result<Message> {
-    info!("exporting {id} on {port} for {client}");
-    let mut m = export(id, port)?;
-    if let Err(e) = fence_open(client, port) {
+/// Under OPS: export `id` on `port` and open it to `client`, connecting
+/// as `hostnqn`. If either cannot be done the export is torn down again: a
+/// volume nobody can reach is worse than an error.
+fn export_to(id: &str, port: u16, client: Ipv4Addr, hostnqn: &str) -> Result<Message> {
+    info!("exporting {id} on {port} for {client} ({hostnqn})");
+    let m = export(id, port)?;
+    if let Err(e) = claim::set_allowed_hosts(Path::new(&nvmet_path()), id, Some(hostnqn))
+        .and_then(|_| fence_open(client, port))
+    {
         warn!("cannot open {port} to {client}: {e}; unexporting {id}");
         if let Err(e2) = remove_export(id) {
             warn!("cleanup of {id} failed too: {e2}");
         }
         return Err(Error::other(format!("fence: {e}")));
     }
-    m.client = Some(client.to_string());
-    Ok(m)
+    Ok(m.admitting(client, Some(hostnqn)))
 }
 
 /// Under OPS, for an LV that was just created: pick a port, export, open
@@ -2743,8 +2814,10 @@ fn export_to(id: &str, port: u16, client: Ipv4Addr) -> Result<Message> {
 /// caller's to roll back.
 fn export_new(id: &str, tags: &[String], client: Ipv4Addr) -> Res<(Message, u16)> {
     let port = pick_port()?;
-    let m = export_to(id, port, client).map_err(Fail::ctx("export"))?;
+    let hostnqn = host_for_client(client).map_err(Fail::ctx("lvs"))?;
+    let m = export_to(id, port, client, &hostnqn).map_err(Fail::ctx("export"))?;
     let mut add = tags.to_vec();
+    add.push(format!("{}={hostnqn}", claim::TAG_HOSTNQN));
     add.push(format!("{TAG_PORT}={port}"));
     add.push(format!("{TAG_CLIENT}={client}"));
     if let Err(e) = retag(id, &[], &add) {
@@ -2896,7 +2969,7 @@ fn export_or_existing(id: &str, tags: &[String], client: Ipv4Addr) -> Res<Messag
             cur.holder
         )));
     }
-    let new = if moving {
+    let mut new = if moving {
         warn!(
             "UNCLAIMED FENCE MOVE: {id} goes from {} (epoch {}, holder {:?}) to {client} without a claim; an old xdebbied? Use POST /claim/{id}; ABE_FENCE_REQUIRE_CLAIM=1 refuses this",
             cur.client.as_deref().unwrap_or("nobody"),
@@ -2915,7 +2988,7 @@ fn export_or_existing(id: &str, tags: &[String], client: Ipv4Addr) -> Res<Messag
                     format!("{id}: trsvcid {svc:?}: {e}"),
                 )
             })?;
-            hand_over(id, tags, port, &cur, &new)?;
+            hand_over(id, tags, port, &cur, &mut new)?;
             svc
         }
         None => {
@@ -2926,30 +2999,24 @@ fn export_or_existing(id: &str, tags: &[String], client: Ipv4Addr) -> Res<Messag
                 port,
                 persisted: false,
             };
+            let hostnqn = match new.hostnqn.clone() {
+                Some(n) => n,
+                None => host_for_client(client).map_err(Fail::ctx("lvs"))?,
+            };
+            new.hostnqn = Some(hostnqn.clone());
             // recorded before the export, so a crash comes back fenced to
             // the new client
             if let Err(e) = claim::Steps::persist(&mut steps, &new) {
                 warn!("could not record port {port} and client {client} on {id}: {e}");
             }
-            export_to(id, port, client).map_err(Fail::ctx("export"))?;
-            if let Some(nqn) = new.hostnqn.as_deref() {
-                if let Err(e) = claim::set_allowed_hosts(Path::new(&nvmet_path()), id, Some(nqn)) {
-                    warn!("{id}: cannot restrict hosts to {nqn}: {e}; unexporting");
-                    if let Err(e2) = remove_export(id) {
-                        warn!("cleanup of {id} failed too: {e2}");
-                    }
-                    return Err(Fail::ctx("allowed_hosts")(e));
-                }
-            }
+            export_to(id, port, client, &hostnqn).map_err(Fail::ctx("export"))?;
             port.to_string()
         }
     };
     if !moving {
         info!("{id} on {svc} stays fenced to {client}");
     }
-    let mut m = Message::exported(id, &svc);
-    m.client = Some(client.to_string());
-    Ok(m)
+    Ok(Message::exported(id, &svc).admitting(client, new.hostnqn.as_deref()))
 }
 
 /// Direct-I/O fio straight at the LV: random writes at ABE_FIO_BS,
@@ -3278,6 +3345,7 @@ fn deleted_message(id: &str, port: Option<String>, text: &str) -> Message {
         base: None,
         sealed: None,
         client: None,
+        hostnqn: None,
     }
 }
 
@@ -4029,8 +4097,8 @@ impl Subsystem {
         info!("making nvmet subsystem dir");
         fs::create_dir_all(&path)?;
 
-        info!("allowing any host");
-        fs::write(format!("{}/attr_allow_any_host", path), "1")?;
+        // nobody, until `set_allowed_hosts` names the client's host NQN
+        fs::write(format!("{}/attr_allow_any_host", path), "0")?;
         Ok(Self {
             name: name.to_string(),
         })

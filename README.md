@@ -44,8 +44,8 @@ Or build it: `cargo build --release`.
 CURL="curl --cacert ca.pem --cert client.pem --key client-key.pem"
 $CURL https://abe.example:2/version
 $CURL 'https://abe.example:2/configure?name=scratch&size=20G'
-# the reply says where it is: {"id": ..., "traddr": ..., "port": ..., "nqn": ...}
-sudo nvme connect -t tcp -a <traddr> -s <port> -n <nqn>
+# the reply's "message" is the line to run:
+sudo nvme connect -a TRADDR -t tcp -s PORT --hostnqn HOSTNQN --hostid HOSTID -n ID
 ```
 
 ## Learn more

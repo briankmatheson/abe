@@ -162,11 +162,11 @@ curl --cacert ca.pem --cert client.pem --key client-key.pem "https://192.168.10.
 ```
 
 ```
-{"message":"sudo nvme connect -a 192.168.10.5 -t tcp -s 23000 -n 4c0f...e1",
+{"message":"sudo nvme connect -a 192.168.10.5 -t tcp -s 23000 --hostnqn nqn.2014-08.org.nvmexpress:uuid:abe0...0a14 --hostid abe0...0a14 -n 4c0f...e1",
  "id":"4c0f...e1","port":"23000","traddr":"192.168.10.5","nqn":"4c0f...e1",
  "bytes":1073741824,
  "perf":{"bs":"4k","iodepth":1,"seconds":5.0,"write_mib_s":31.2,"write_iops":7990.0,"write_lat_us":121.4,"trimmed":true},
- "existing":false,"client":"192.168.10.20"}
+ "existing":false,"client":"192.168.10.20","hostnqn":"nqn.2014-08.org.nvmexpress:uuid:abe0...0a14"}
 ```
 
 Ids are 32 hex characters, shortened here; your `perf` numbers will
@@ -179,7 +179,7 @@ Run the `message` line on the initiator:
 
 ```
 sudo modprobe nvme-tcp
-sudo nvme connect -a 192.168.10.5 -t tcp -s 23000 -n 4c0f...e1
+sudo nvme connect -a 192.168.10.5 -t tcp -s 23000 --hostnqn nqn.2014-08.org.nvmexpress:uuid:abe0...0a14 --hostid abe0...0a14 -n 4c0f...e1
 ls -l /dev/disk/by-id/ | grep nvme-uuid
 ```
 

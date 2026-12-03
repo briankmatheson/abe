@@ -108,8 +108,9 @@ box's established NVMe/TCP session was never cut.
 - **A crash in the middle comes back safe.** The claim is recorded
   first, so a restarted abe fences to the new holder, and every re-export
   pass cuts anyone still connected to a port who is not its client.
-- **Optionally, one host NQN.** A claim with `hostnqn` sets
-  `attr_allow_any_host` 0 and `allowed_hosts` to that one host.
+- **One host NQN.** `attr_allow_any_host` is always 0 and `allowed_hosts`
+  holds the one host the claim names, or the one abe picked for the
+  client's address; after a release it is empty.
 
 ### What it does not guarantee
 
