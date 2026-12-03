@@ -33,6 +33,12 @@ for sub in "$root"/subsystems/*; do
         echo 0 > "$ns/enable" 2>/dev/null || true
         rmdir "$ns"
     done
+    # a subsystem with a host in allowed_hosts cannot be removed
+    for host in "$sub"/allowed_hosts/*; do
+        [ -L "$host" ] || continue
+        rm "$host"
+        rmdir "$root/hosts/$(basename "$host")" 2>/dev/null || true   # another subsystem may still name it
+    done
     rmdir "$sub"
     n=$((n + 1))
 done
