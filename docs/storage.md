@@ -46,7 +46,8 @@ sudo lvextend --poolmetadatasize +1G abe/pool
 
 abe treats every LV whose name is 32 hex characters as one of its
 volumes and ignores all others, so the pool, xdebbie's `base-IMAGE` LVs
-and anything else can share the VG.
+and anything else can share the VG. The API acts only on those: a path
+like `/id/<id>` with any other name is a 404.
 
 ## Make a volume
 
@@ -155,7 +156,7 @@ one.
    origin's size; smaller is a 400. `name=` works as for `/configure`. An
    unsealed base cannot be cloned (409).
 
-Any thin volume in abe's pool can be cloned, not only a base. The clone
+Any thin abe volume in abe's pool can be cloned, not only a base. The clone
 drops the `abe_*` tags it inherits, and abe clears the activation-skip
 flag LVM gives thin snapshots, so the clone comes up after a reboot.
 

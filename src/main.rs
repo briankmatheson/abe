@@ -2234,7 +2234,7 @@ struct ClaimConflict {
 /// and the new claim; 409 with the current claim otherwise.
 async fn claim_post(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    EP(id): EP<String>,
+    VolumeId(id): VolumeId,
     Json(req): Json<claim::ClaimRequest>,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
@@ -2331,7 +2331,7 @@ fn release_locked(
 /// epoch is stale.
 async fn release_post(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    EP(id): EP<String>,
+    VolumeId(id): VolumeId,
     Json(req): Json<claim::ReleaseRequest>,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
@@ -2367,7 +2367,7 @@ async fn release_post(
 
 /// GET /claim/<id>: the claim as it stands (epoch 0, no holder: never
 /// claimed).
-async fn claim_get(EP(id): EP<String>) -> std::result::Result<Json<claim::Claim>, ApiError> {
+async fn claim_get(VolumeId(id): VolumeId) -> std::result::Result<Json<claim::Claim>, ApiError> {
     run_blocking(move || {
         let lvs = list_lvs().map_err(Fail::ctx("lvs"))?;
         let lv = lvs
@@ -2621,7 +2621,7 @@ fn existing_base(lv: &Lv, image: &str, want: Option<u64>, client: Ipv4Addr) -> R
 
 /// GET /seal/<id>: a filled base is frozen: unexported, never exported
 /// again, clone-only. Idempotent.
-async fn seal(EP(id): EP<String>) -> std::result::Result<Json<SealReply>, ApiError> {
+async fn seal(VolumeId(id): VolumeId) -> std::result::Result<Json<SealReply>, ApiError> {
     info!("seal {id}");
     run_blocking(move || {
         with_ops(|| {
@@ -2682,7 +2682,7 @@ struct GrowReply {
 /// client's to grow, if it wants to (aviary leaves the new space as a write
 /// test reserve after the filesystem's end).
 async fn grow(
-    EP(id): EP<String>,
+    VolumeId(id): VolumeId,
     Query(p): Query<GrowParams>,
 ) -> std::result::Result<Json<GrowReply>, ApiError> {
     info!("grow {id} to {} bytes", p.bytes);
@@ -3221,7 +3221,7 @@ fn parse_fio(json: &str, bs: &str, iodepth: u32) -> Option<Perf> {
 /// GET /id/<id>: (re-)export an existing volume. Idempotent.
 async fn attach(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    EP(id): EP<String>,
+    VolumeId(id): VolumeId,
 ) -> std::result::Result<Json<Message>, ApiError> {
     let client = client_ip(peer).map_err(Fail::into_api)?;
     info!("attach id is {id} for {client}");
@@ -3246,7 +3246,7 @@ async fn qos_all() -> Json<qos::Report> {
 
 /// GET /qos/<id>: one export's share. Unshaped (`ceiling_iops` null) while
 /// the arbiter is off or has not seen the volume yet.
-async fn qos_one(EP(id): EP<String>) -> Json<serde_json::Value> {
+async fn qos_one(VolumeId(id): VolumeId) -> Json<serde_json::Value> {
     let r = qos::report();
     let v = r.volumes.get(&id);
     Json(serde_json::json!({
@@ -3268,7 +3268,7 @@ async fn qos_one(EP(id): EP<String>) -> Json<serde_json::Value> {
 
 /// DELETE /id/<id>: stop exporting the volume and remove its LV.
 /// Idempotent: returns 404 only if neither an export nor an LV exists.
-async fn detach(EP(id): EP<String>) -> std::result::Result<Json<Message>, ApiError> {
+async fn detach(VolumeId(id): VolumeId) -> std::result::Result<Json<Message>, ApiError> {
     info!("delete id is {}", id);
     run_blocking(move || with_ops(|| remove_volume(&id)))
         .await
@@ -3502,7 +3502,7 @@ async fn utilization() -> std::result::Result<Json<Utilization>, ApiError> {
 /// writes) and export it. The origin may be any thin volume in abe's pool.
 async fn clone_volume(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    EP(origin): EP<String>,
+    VolumeId(origin): VolumeId,
     Query(p): Query<CloneParams>,
 ) -> std::result::Result<Json<CloneReply>, ApiError> {
     let client = client_ip(peer).map_err(Fail::into_api)?;
@@ -3654,6 +3654,44 @@ fn clone_lv(origin: &str, name: &str, grow_to: Option<u64>) -> Result<()> {
 /// abe's own volumes are named by their id: 32 hex chars.
 fn is_volume_id(name: &str) -> bool {
     name.len() == 32 && name.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// The `<id>` of a route like `/id/<id>`, checked to be a volume id before
+/// the handler runs. The VG is shared (the thin pool, `wipe-<id>` LVs
+/// waiting for their wipe, xdebbie's `base-IMAGE` LVs, anyone's), and the
+/// handlers find LVs by name, so without this a client could delete,
+/// export, grow or claim an LV that is not abe's. Bases are volumes too:
+/// their ids come from `/configure?base=`, the image is only a tag. Every
+/// route with an `<id>` takes this, so all of them refuse the same way:
+/// 404 before the OPS lock, LVM or configfs.
+struct VolumeId(String);
+
+#[axum::async_trait]
+impl<S: Send + Sync> axum::extract::FromRequestParts<S> for VolumeId {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        state: &S,
+    ) -> std::result::Result<Self, ApiError> {
+        // A path that does not even decode (bad UTF-8) names no volume either.
+        let EP(id) = EP::<String>::from_request_parts(parts, state)
+            .await
+            .map_err(|e| Fail::new(StatusCode::NOT_FOUND, e.body_text()).into_api())?;
+        checked_volume_id(id).map(VolumeId).map_err(Fail::into_api)
+    }
+}
+
+/// `id` if it is a volume id; a 404 otherwise. `{:?}` because the id
+/// came from the URL and goes into the log: no raw newlines.
+fn checked_volume_id(id: String) -> Res<String> {
+    if is_volume_id(&id) {
+        return Ok(id);
+    }
+    Err(Fail::new(
+        StatusCode::NOT_FOUND,
+        format!("no volume {id:?}: a volume id is 32 hex characters"),
+    ))
 }
 
 /// `lv_tags` and `lv_active` are last so the earlier indices never move.
@@ -4338,22 +4376,7 @@ async fn main() {
     // say what it does); initiators read their ceilings from /qos/<id>.
     qos::spawn(nvmet_path(), measure_drive);
 
-    let app = Router::new()
-        .route("/id/:id", get(attach).delete(detach))
-        .route("/configure", get(configure))
-        .route("/clone/:id", get(clone_volume))
-        .route("/volumes", get(volumes))
-        .route("/utilization", get(utilization))
-        .route("/reexport", get(reexport))
-        .route("/seal/:id", get(seal))
-        .route("/grow/:id", get(grow))
-        .route("/qos", get(qos_all))
-        .route("/qos/:id", get(qos_one))
-        .route("/claim/:id", get(claim_get).post(claim_post))
-        .route("/claim/:id/release", axum::routing::post(release_post))
-        .route("/leader", get(leader::get).post(leader::post))
-        .route("/version", get(version))
-        .layer(axum::middleware::from_fn(leader::guard));
+    let app = api_router();
 
     info!(
         "vg={} thin_pool={:?} bind={} advertise={} nvmet={} ports={port_min}-{port_max} nft={} tls={}",
@@ -4453,6 +4476,27 @@ fn listen_config() -> Listen {
 /// plain HTTP with ABE_TLS=off) until the process ends. Handlers get the
 /// peer address in both modes. Exits 5 if the default address cannot be put
 /// on the loopback or any address cannot be bound.
+/// Every route abe serves. A route whose path has an `<id>` takes a
+/// `VolumeId`, so a name that is not a volume id never reaches it.
+fn api_router() -> Router {
+    Router::new()
+        .route("/id/:id", get(attach).delete(detach))
+        .route("/configure", get(configure))
+        .route("/clone/:id", get(clone_volume))
+        .route("/volumes", get(volumes))
+        .route("/utilization", get(utilization))
+        .route("/reexport", get(reexport))
+        .route("/seal/:id", get(seal))
+        .route("/grow/:id", get(grow))
+        .route("/qos", get(qos_all))
+        .route("/qos/:id", get(qos_one))
+        .route("/claim/:id", get(claim_get).post(claim_post))
+        .route("/claim/:id/release", axum::routing::post(release_post))
+        .route("/leader", get(leader::get).post(leader::post))
+        .route("/version", get(version))
+        .layer(axum::middleware::from_fn(leader::guard))
+}
+
 async fn serve(app: Router, listen: Listen) {
     let Listen { addrs, tls } = listen;
     let scheme = if tls.is_some() { "https" } else { "http" };
@@ -5110,6 +5154,98 @@ mod tests {
         assert_eq!(wiping_id(id), None);
         assert_eq!(wiping_id("wipe-pool"), None);
         assert_eq!(wiping_id("base-xdebbie-base"), None);
+    }
+
+    /// Path ids that must never reach LVM: other LVs in the VG, near
+    /// misses, and what a decoded `%2F` or `%2e` can turn into.
+    const NOT_VOLUME_IDS: &[&str] = &[
+        "",
+        "pool",
+        "base-debian-13",
+        "debian-13",
+        "wipe-0123456789abcdef0123456789abcdef",
+        "0123456789abcdef0123456789abcde",
+        "0123456789abcdef0123456789abcdef0",
+        "0123456789abcdef0123456789abcdeg",
+        "0123456789abcdef-0123456789abcdef",
+        "0123456789abcdef0123456789abcde\n",
+        "..",
+        "../../etc/passwd",
+        "../0123456789abcdef0123456789abcd",
+        "0123456789abcdef/0123456789abcdef",
+    ];
+
+    #[test]
+    fn path_ids_must_be_volume_ids() {
+        let id = "0123456789abcdef0123456789abcdef";
+        assert_eq!(checked_volume_id(id.to_string()).unwrap(), id);
+        for bad in NOT_VOLUME_IDS {
+            let e = checked_volume_id(bad.to_string()).unwrap_err();
+            assert_eq!(e.status, StatusCode::NOT_FOUND, "{bad:?}");
+            assert!(!e.error.contains('\n'), "raw newline in {:?}", e.error);
+        }
+    }
+
+    /// One plain-HTTP request to `addr`; the whole reply.
+    async fn plain_request(addr: SocketAddr, method: &str, path: &str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: abe\r\nConnection: close\r\n\
+             Content-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}"
+        );
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).await.unwrap();
+        out
+    }
+
+    /// Every route with an `<id>` answers a name that is not a volume id
+    /// with a JSON 404 from the extractor. CI has no LVM, so a handler
+    /// that got as far as `lvs` would answer 500 instead.
+    #[tokio::test]
+    async fn every_id_route_refuses_what_is_not_a_volume_id() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(
+            axum_server::from_tcp(listener)
+                .serve(api_router().into_make_service_with_connect_info::<SocketAddr>()),
+        );
+        let routes = [
+            ("GET", "/id/"),
+            ("DELETE", "/id/"),
+            ("GET", "/clone/"),
+            ("GET", "/seal/"),
+            ("GET", "/grow/"),
+            ("GET", "/qos/"),
+            ("GET", "/claim/"),
+            ("POST", "/claim/"),
+        ];
+        let ids = [
+            "wipe-0123456789abcdef0123456789abcdef",
+            "pool",
+            "..%2F..%2Fetc",
+            "%ff",
+        ];
+        for (method, route) in routes {
+            for id in ids {
+                let reply = plain_request(addr, method, &format!("{route}{id}")).await;
+                assert!(
+                    reply.starts_with("HTTP/1.1 404"),
+                    "{method} {route}{id}: {reply}"
+                );
+                assert!(
+                    reply.contains(r#"{"error":"#),
+                    "{method} {route}{id}: {reply}"
+                );
+            }
+        }
+        let release = plain_request(addr, "POST", "/claim/pool/release").await;
+        assert!(release.starts_with("HTTP/1.1 404"), "{release}");
+        // A volume id gets through (/qos/<id> only reads memory).
+        let qos = plain_request(addr, "GET", "/qos/0123456789abcdef0123456789abcdef").await;
+        assert!(qos.starts_with("HTTP/1.1 200"), "{qos}");
+        server.abort();
     }
 
     #[test]
