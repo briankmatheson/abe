@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- Security fix: every route with an `<id>` in its path (`GET` and
+  `DELETE /id`, `/clone`, `/seal`, `/grow`, `/qos`, `/claim`,
+  `/claim/<id>/release`) now answers 404 unless the id is a volume id
+  (32 hex characters), before it takes the lock or looks at LVM or
+  nvmet. Until now these found the LV by name, so any client with a
+  certificate could export, grow, claim, seal or delete any LV in the
+  VG, not only abe's own: the thin pool's neighbours, a `wipe-<id>` LV
+  waiting for its wipe, another program's LVs. `/clone` of a thin LV
+  that is not an abe volume is now a 404 too.
+
 ## 0.15.0
 
 - abe never sets nvmet's `attr_allow_any_host` any more. Every export

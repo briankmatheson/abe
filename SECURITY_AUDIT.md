@@ -145,7 +145,13 @@ box's established NVMe/TCP session was never cut.
 ### Input validation
 
 Volume ids are 32 hex characters (`is_volume_id`) and anything else in a
-path is answered 404 without touching LVM or configfs. `name` and
+path is answered 404 without touching LVM or configfs: every route with
+an `<id>` (`/id`, `/clone`, `/seal`, `/grow`, `/qos`, `/claim`,
+`/claim/<id>/release`) takes it through one extractor (`VolumeId`)
+before the handler runs. *(Fixed after 0.15.0: until then the handlers
+looked the path up as an LV name, so a client certificate could export,
+grow, claim, seal or delete any LV in the VG, such as a `wipe-<id>` LV
+or another program's LV.)* `name` and
 `base` values are restricted to `[A-Za-z0-9._+:-]{1,128}` before they
 become LVM tags. Sizes go through `lvcreate` as `-L`/`-V` arguments,
 never a shell.

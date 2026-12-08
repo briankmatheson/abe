@@ -96,6 +96,12 @@ handshake fails. Every reply is JSON. Errors are
 LVM, nvmet or nft step is a 500 whose message names the step (for
 example `lvcreate failed: ...`).
 
+Every `<id>` in a path is a volume id: 32 hex characters, as `/configure`
+and `/clone` return them (a base's id too; its image name is only a tag).
+Anything else, such as another LV in the VG or a `wipe-<id>`, is a 404
+`no volume "<id>": a volume id is 32 hex characters`, answered before
+abe looks at LVM or nvmet.
+
 Requests that export something (`/configure`, `GET /id`, `/clone`) open
 the port to the request's source address. A source that is IPv6 (and not
 v4-mapped) is a 400: `fence needs an IPv4 client address`.
@@ -254,7 +260,7 @@ layers, `warning`.
 | Status | When |
 |---|---|
 | 400 | Bad `name`; the origin is not a thin LV in `ABE_VG/ABE_THIN_POOL`; `bytes` smaller than the origin. |
-| 404 | No such origin. |
+| 404 | No such origin, or `<id>` is not a volume id. |
 | 409 | The origin is a base that is not sealed yet; `name` matched a smaller volume. |
 | 503 | No free port. |
 
@@ -343,7 +349,8 @@ while the arbiter has not seen the volume. A ceiling or guarantee is
 `null` (unlimited) while that dimension is not shaped: its capacity is
 not known, and for bytes/s no `ABE_QOS_MAX_BPS` is set. The `read_` and
 `write_` ceilings split the ceiling for cgroup `io.max`
-([storage](storage.md#sharing-the-drive-ceilings)). Never a 404.
+([storage](storage.md#sharing-the-drive-ceilings)). Never a 404 for a
+volume id, even one abe does not have.
 
 abe never throttles anything itself. The initiator applies the ceiling.
 
