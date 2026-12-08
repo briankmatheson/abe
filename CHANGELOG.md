@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.16.0
+
 - Security fix: every route with an `<id>` in its path (`GET` and
   `DELETE /id`, `/clone`, `/seal`, `/grow`, `/qos`, `/claim`,
   `/claim/<id>/release`) now answers 404 unless the id is a volume id
